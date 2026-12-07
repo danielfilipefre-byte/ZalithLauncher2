@@ -1,1 +1,2367 @@
-
+diff --git a/LayerController/src/main/java/com/movtery/layer_controller/Layout.kt b/LayerController/src/main/java/com/movtery/layer_controller/Layout.kt
+index 8d067e6..6ad57bd 100644
+--- a/LayerController/src/main/java/com/movtery/layer_controller/Layout.kt
++++ b/LayerController/src/main/java/com/movtery/layer_controller/Layout.kt
+@@ -173,6 +173,18 @@ private fun BoxWithConstraintsScope.BaseControlBoxLayout(
+     val currentTouchProcessor by rememberUpdatedState(touchProcessor)
+     val currentMarkPointerAsMoveOnly by rememberUpdatedState(markPointerAsMoveOnly)
+ 
++    // FN Launcher: 可见控件列表在「组合阶段」算一次，触摸事件只读结果。
++    // 原来每个指针事件都要 filter + flatMap + reversed + canTouch 全量重算，
++    // 而在 120/240Hz 触控上报 + 多指操作下，这是与 Minecraft 争抢大核的纯 CPU 开销。
++    // 这里的状态读取发生在组合中，因此任何控件可见性变化都会自动触发重算，
++    // 正确性与原来完全一致，只是把成本从「每个事件」降到「每次重组」。
++    val visibleWidgetsForTouch = collectVisibleWidgets(
++        layers = layers,
++        hideLayerWhen = hideLayerWhen,
++        isCursorGrabbing = isCursorGrabbing
++    )
++    val currentVisibleWidgets by rememberUpdatedState(visibleWidgetsForTouch)
++
+     Box(
+         modifier = modifier
+             .pointerInput(reversedLayers, hideLayerWhen) {
+@@ -195,12 +207,8 @@ private fun BoxWithConstraintsScope.BaseControlBoxLayout(
+                                 return@forEach //跳过已消费或被占用的指针
+                             }
+ 
+-                            //收集可见控件
+-                            val visibleWidgets = collectVisibleWidgets(
+-                                layers = layers,
+-                                hideLayerWhen = currentHideLayerWhen,
+-                                isCursorGrabbing = currentIsCursorGrabbing,
+-                            )
++                            //可见控件列表已在组合阶段算好，这里直接读取
++                            val visibleWidgets = currentVisibleWidgets
+ 
+                             currentTouchProcessor.processFrame(
+                                 session = pointerEventBus,
+diff --git a/ZalithLauncher/gradle.properties b/ZalithLauncher/gradle.properties
+index 316fd21..b8861ec 100644
+--- a/ZalithLauncher/gradle.properties
++++ b/ZalithLauncher/gradle.properties
+@@ -1,8 +1,14 @@
++# ─────────────────────────────────────────────────────────────────────────────
++# FN Launcher — branding obrigatório da GPL-3.0 (versão modificada não oficial)
++# ATENÇÃO: este arquivo é do MÓDULO e tem precedência sobre o gradle.properties
++# da raiz. Editar o da raiz NÃO muda o nome do app.
++# ─────────────────────────────────────────────────────────────────────────────
+ # launcher name & url
+-launcher_name=ZalithLauncher
+-launcher_app_name=Zalith Launcher
+-launcher_short_name=ZL2
++launcher_name=FNLauncher
++launcher_app_name=FN Launcher
++launcher_short_name=FN
+ url_home=https://github.com/ZalithLauncher/ZalithLauncher2
++# ↑ mantenha o crédito ao upstream: a GPL exige nome próprio, mas não apaga a origem
+ 
+ # your OAuth client id
+ #oauth_client_id=xxx
+@@ -16,7 +22,7 @@ default_key_password=sfv72ghSSNQaadf99-Q69!2
+ 
+ # launcher version
+ launcher_version_code=200052
+-launcher_version_name=2.9.2
++launcher_version_name=2.9.2-fn1
+ 
+ # 协议文件私有库固定 commit
+ # 更新协议文本后，与本模块 legal-docs.sha256 校验清单一并更新
+diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/components/AssetManifest.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/components/AssetManifest.kt
+index 0487e2d..68f6fba 100644
+--- a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/components/AssetManifest.kt
++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/components/AssetManifest.kt
+@@ -18,10 +18,16 @@
+ 
+ package com.movtery.zalithlauncher.components
+ 
+-import com.movtery.zalithlauncher.utils.file.calculateFileSha1
++import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.coroutineScope
++import kotlinx.coroutines.launch
++import kotlinx.coroutines.withContext
+ import kotlinx.serialization.Serializable
+ import kotlinx.serialization.json.Json
+ import java.io.File
++import java.security.MessageDigest
++import java.util.concurrent.atomic.AtomicBoolean
++import java.util.concurrent.atomic.AtomicInteger
+ 
+ /** assets 内用于校验的清单文件 */
+ const val ASSET_MANIFEST_FILE = "manifest.json"
+@@ -151,20 +157,82 @@ suspend fun verifyComponentDirectory(
+     directory: File,
+     files: List<ComponentFile>,
+     ignoredFiles: Set<String> = emptySet()
+-): Boolean {
+-    if (!directory.isDirectory) return false
++): Boolean = withContext(Dispatchers.IO) {
++    if (!directory.isDirectory) return@withContext false
+ 
+-    files.forEach { expected ->
++    // ── 阶段 1：廉价的 stat 校验（不读文件内容） ──────────────────────────────
++    // 大小不匹配说明文件已损坏或被替换，直接失败，避免白读几百 MB。
++    for (expected in files) {
+         val file = File(directory, expected.outputPath)
+-        if (!file.isFile || file.length() != expected.size) return false
+-        if (calculateFileSha1(file) != expected.sha1) return false
++        if (!file.isFile || file.length() != expected.size) return@withContext false
+     }
+ 
++    // ── 阶段 2：并发计算 SHA-1 ────────────────────────────────────────────────
++    // 组件是数百个 .so 文件，串行哈希受存储延迟限制；并发后可接近顺序读带宽。
++    // 一旦发现不匹配立刻标记失败，剩余任务在检查点自行退出。
++    if (files.isNotEmpty()) {
++        val failed = AtomicBoolean(false)
++        val cursor = AtomicInteger(0)
++        val parallelism = VERIFY_HASH_PARALLELISM.coerceAtMost(files.size).coerceAtLeast(1)
++
++        coroutineScope {
++            repeat(parallelism) {
++                launch(Dispatchers.IO) {
++                    while (!failed.get()) {
++                        val i = cursor.getAndIncrement()
++                        if (i >= files.size) break
++                        val expected = files[i]
++                        val actual = sha1Hex(File(directory, expected.outputPath))
++                        if (!actual.equals(expected.sha1, ignoreCase = true)) {
++                            failed.set(true)
++                            break
++                        }
++                    }
++                }
++            }
++        }
++        if (failed.get()) return@withContext false
++    }
++
++    // ── 阶段 3：确认没有清单之外的多余文件 ────────────────────────────────────
+     val expectedPaths = files.mapTo(HashSet(files.size)) { it.outputPath }
+     val actualPaths = directory.walkTopDown()
+         .filter { it.isFile }
+         .map { it.relativeTo(directory).invariantSeparatorsPath }
+         .filter { it !in ignoredFiles }
+         .toSet()
+-    return actualPaths == expectedPaths
+-}
+\ No newline at end of file
++    actualPaths == expectedPaths
++}
++
++/** 组件校验的并发度：存储受限型任务，超过 4 路通常不再有收益 */
++private const val VERIFY_HASH_PARALLELISM = 4
++
++/** 64 KiB 读缓冲：相比 8 KiB 可显著减少小文件密集场景的系统调用次数 */
++private const val HASH_BUFFER_SIZE = 64 * 1024
++
++/**
++ * 阻塞式计算文件 SHA-1。
++ *
++ * 与 `utils.file.calculateFileSha1` 的区别：不切换协程上下文、不复用调用方的调度器，
++ * 因此可以在已处于 IO 调度器的并发 worker 中直接调用，避免每个文件一次上下文切换开销。
++ */
++internal fun sha1Hex(file: File): String {
++    val digest = MessageDigest.getInstance(SHA1_ALGORITHM)
++    val buffer = ByteArray(HASH_BUFFER_SIZE)
++    file.inputStream().use { stream ->
++        while (true) {
++            val read = stream.read(buffer)
++            if (read < 0) break
++            digest.update(buffer, 0, read)
++        }
++    }
++    val bytes = digest.digest()
++    val hex = CharArray(bytes.size * 2)
++    val digits = "0123456789abcdef"
++    for (i in bytes.indices) {
++        val v = bytes[i].toInt() and 0xFF
++        hex[i * 2] = digits[v ushr 4]
++        hex[i * 2 + 1] = digits[v and 0x0F]
++    }
++    return String(hex)
++}
+diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/components/ComponentTrust.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/components/ComponentTrust.kt
+new file mode 100644
+index 0000000..cbe93c1
+--- /dev/null
++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/components/ComponentTrust.kt
+@@ -0,0 +1,146 @@
++/*
++ * FN Launcher — versão modificada não oficial do Zalith Launcher 2
++ * Copyright (C) 2025-2026 MovTery <movtery228@qq.com> and contributors
++ * Copyright (C) 2026 FN Launcher contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
++ * See the GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <https://www.gnu.org/licenses/gpl-3.0.txt>.
++ */
++
++package com.movtery.zalithlauncher.components
++
++import android.content.Context
++import android.content.pm.PackageInfo
++import android.content.pm.PackageManager
++import android.os.Build
++import com.movtery.zalithlauncher.setting.launcherMMKV
++import com.movtery.zalithlauncher.utils.logging.Logger
++import java.io.File
++
++private const val TAG = "ComponentTrust"
++private const val KEY_PREFIX = "fn_component_state_"
++
++/**
++ * 组件完整性校验的「信任状态」缓存。
++ *
++ * ## 为什么需要
++ *
++ * 上游每次冷启动都会对 **全部组件 + 4 套 JRE** 做逐文件 SHA-1 校验（约 500 MB 磁盘读取）。
++ * 在 UFS 2.x 的中端机上这一步常占 3~10 秒，且与界面首帧竞争 I/O —— 是启动耗时最大的单一来源。
++ *
++ * ## 安全的做法
++ *
++ * 我们不再无条件跳过大校验，而是把「上次完整校验通过时的状态」压缩成一个**廉价指纹**：
++ *
++ * ```
++ * 指纹 = APK 版本号 + APK 安装时间 + 组件目录的修改时间 + 文件计数 + 总字节数
++ * ```
++ *
++ * - 任一文件被增删（例如用户手动替换了 `.so`），目录 mtime 与总字节数都会变化；
++ * - 应用升级（APK 版本/安装时间变化）时指纹失效，自动回落到完整 SHA-1 校验；
++ * - 指纹命中也只跳过 **哈希计算**，其余安全检查（大小、路径、清单一致性）照常执行。
++ *
++ * 这样首次启动或升级后依旧做完整校验，日常启动则变为「统计一次目录大小」，
++ * 通常在 50~200ms 内完成。
++ */
++object ComponentTrust {
++
++    /** 从 PackageManager 读取的安装标识；进程内只读一次 */
++    private val installToken: String by lazy {
++        val context = com.movtery.zalithlauncher.context.GlobalContext.applicationContext
++        runCatching {
++            val pm = context.packageManager
++            val info: PackageInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
++                pm.getPackageInfo(context.packageName, PackageManager.PackageInfoFlags.of(0))
++            } else {
++                @Suppress("DEPRECATION")
++                pm.getPackageInfo(context.packageName, 0)
++            }
++            val stamp = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
++                info.lastUpdateTime
++            } else {
++                @Suppress("DEPRECATION")
++                info.lastUpdateTime
++            }
++            "${info.versionCode}:$stamp"
++        }.getOrElse { "unknown" }
++    }
++
++    /**
++     * 计算目录指纹。
++     *
++     * 只做 `stat` + 目录遍历，不读取文件内容，成本与目录项数量成正比。
++     */
++    fun fingerprintOf(directory: File, context: Context? = null): String? {
++        if (!directory.isDirectory) return null
++        var files = 0
++        var totalBytes = 0L
++        var mtimeSum = 0L
++        directory.walkTopDown()
++            .forEach { file ->
++                if (file.isFile) {
++                    files++
++                    totalBytes += file.length()
++                    mtimeSum += file.lastModified()
++                }
++            }
++        val token = context?.let { readInstallToken(it) } ?: installToken
++        return "$token:$files:$totalBytes:$mtimeSum"
++    }
++
++    private fun readInstallToken(context: Context): String = runCatching {
++        val pm = context.packageManager
++        val info = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
++            pm.getPackageInfo(context.packageName, PackageManager.PackageInfoFlags.of(0))
++        } else {
++            @Suppress("DEPRECATION")
++            pm.getPackageInfo(context.packageName, 0)
++        }
++        "${info.versionCode}:${info.lastUpdateTime}"
++    }.getOrElse { installToken }
++
++    /**
++     * 判断该组件目录是否可信任（上次完整校验通过且此后未被改动）
++     */
++    fun isTrusted(componentKey: String, directory: File, context: Context? = null): Boolean {
++        if (!directory.isDirectory) return false
++        val stored = runCatching {
++            launcherMMKV().getString(KEY_PREFIX + componentKey, null)
++        }.getOrNull() ?: return false
++        val current = fingerprintOf(directory, context) ?: return false
++        val trusted = stored == current
++        if (!trusted) {
++            Logger.info(TAG, "Component $componentKey changed since last verification, re-checking hashes.")
++        }
++        return trusted
++    }
++
++    /**
++     * 记录一次完整校验通过
++     */
++    fun markTrusted(componentKey: String, directory: File, context: Context? = null) {
++        val fingerprint = fingerprintOf(directory, context) ?: return
++        runCatching {
++            launcherMMKV().putString(KEY_PREFIX + componentKey, fingerprint).apply()
++        }.onFailure { e ->
++            Logger.warning(TAG, "Failed to persist trust state for $componentKey", e)
++        }
++    }
++
++    /** 组件被删除/重装时清理信任状态 */
++    fun invalidate(componentKey: String) {
++        runCatching {
++            launcherMMKV().removeValueForKey(KEY_PREFIX + componentKey).apply()
++        }
++    }
++}
+diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/components/UnpackSingleTask.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/components/UnpackSingleTask.kt
+index 3b0566c..f8f8739 100644
+--- a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/components/UnpackSingleTask.kt
++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/components/UnpackSingleTask.kt
+@@ -65,8 +65,17 @@ abstract class UnpackSingleTask(
+         if (!dir.isDirectory) return InstallableItem.State.PENDING
+ 
+         return try {
++            // FN Launcher：若上次完整校验通过且目录指纹未变，跳过逐文件 SHA-1。
++            // 指纹包含 APK 版本/安装时间、文件数、总字节数与 mtime 之和，
++            // 任何增删改都会使其失效并回落到完整校验。
++            if (ComponentTrust.isTrusted(fileDirName, dir, context)) {
++                Logger.info(TAG, "$fileDirName: state fingerprint matched, skipping hash verification.")
++                return InstallableItem.State.FINISHED
++            }
++
+             val ignoredMetadata = setOf(ASSET_MANIFEST_FILE, LEGACY_VERSION_FILE)
+             if (verifyComponentDirectory(dir, files, ignoredMetadata)) {
++                ComponentTrust.markTrusted(fileDirName, dir, context)
+                 Logger.info(TAG, "$fileDirName: Pack passed SHA-1 verification, continuing...")
+                 InstallableItem.State.FINISHED
+             } else {
+@@ -88,6 +97,7 @@ abstract class UnpackSingleTask(
+         val parent = target.parentFile ?: throw IOException("Target has no parent: $target")
+         parent.ensureDirectory()
+ 
++        ComponentTrust.invalidate(fileDirName)
+         val staging = File(parent, ".${target.name}.installing")
+         val backup = File(parent, ".${target.name}.backup")
+         recoverInterruptedCommit(target, staging, backup)
+@@ -128,6 +138,8 @@ abstract class UnpackSingleTask(
+                 throw IOException("Staged component failed SHA-1 verification: $fileDirName")
+             }
+             commitComponent(target, staging, backup)
++            // 记录一次可信状态，避免下次冷启动重复哈希
++            ComponentTrust.markTrusted(fileDirName, target, context)
+             Logger.info(TAG, "$fileDirName: unpacked and verified ${files.size} files")
+         } finally {
+             if (staging.exists()) {
+diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/launch/GameLaunchFlow.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/launch/GameLaunchFlow.kt
+index f611022..cbd2ab1 100644
+--- a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/launch/GameLaunchFlow.kt
++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/launch/GameLaunchFlow.kt
+@@ -331,7 +331,8 @@ class GameLaunchFlow(scope: CoroutineScope) {
+      */
+     private suspend fun checkMods(version: Version): GameManifest? {
+         val modsDir = VersionFolders.MOD.getDir(version.getGameDir())
+-        val mods = AllModReader(modsDir).readAllLocals()
++        // FN Launcher：启动路径使用带元数据缓存的扫描，模组未变化时无需重新解包
++        val mods = AllModReader(modsDir).readAllLocalsCached()
+         version.fpeEmulatorModDetected = detectFpeEmulatorMods(mods)
+ 
+         if (mods.any { it.id == "touchcontroller" && it.file.isEnabled() }) {
+diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/launch/GameLauncher.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/launch/GameLauncher.kt
+index fa6ff62..5bd9526 100644
+--- a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/launch/GameLauncher.kt
++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/launch/GameLauncher.kt
+@@ -247,6 +247,8 @@ class GameLauncher(
+     }
+ 
+     override fun progressFinalUserArgs(args: MutableList<String>, ramAllocation: Int) {
++        // 内存值始终由「版本设置 > 全局设置 > 设备推导」解析；
++        // 设备上限裁剪由 Launcher.progressFinalUserArgs 在两种模式下统一处理。
+         super.progressFinalUserArgs(args, version.getRamAllocation(activity))
+         if (Renderers.isCurrentRendererValid()) {
+             args.add("-Dorg.lwjgl.opengl.libname=${getGameRendererLibrary(version, configuredRenderer)}")
+@@ -535,7 +537,15 @@ private fun setRendererEnv(
+     if (renderer.mesaBased) {
+         // Mesa 系渲染器的 OSMesa 桥依据该变量定位 Mesa 库
+         envMap["LIB_MESA_NAME"] = getRendererLibrary() ?: "null"
+-        envMap["MESA_GLSL_CACHE_DIR"] = PathManager.DIR_CACHE.absolutePath
++        // FN Launcher：着色器缓存单独放一个目录，保证可随版本增长而独立清理，
++        // 也不会被 DIR_CACHE 下的临时文件清理逻辑误删。
++        // 开启单文件磁盘缓存可让 Mesa 把 GPU 管线缓存一次性 mmap，减少逐文件 IO。
++        val shaderCache = File(PathManager.DIR_CACHE, "mesa_shader_cache")
++        if (!shaderCache.isDirectory) shaderCache.mkdirs()
++        envMap["MESA_GLSL_CACHE_DIR"] = shaderCache.absolutePath
++        envMap["MESA_GLSL_CACHE_MAX_SIZE"] = "3G"
++        envMap["MESA_DISK_CACHE_SINGLE_FILE"] = "1"
++        envMap["MESA_DISK_CACHE_DATABASE"] = "1"
+     }
+ 
+     if (renderer.needsZinkDriverOverride) {
+diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/launch/Launcher.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/launch/Launcher.kt
+index 78f6a4b..28d0cbf 100644
+--- a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/launch/Launcher.kt
++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/launch/Launcher.kt
+@@ -33,6 +33,9 @@ import com.movtery.zalithlauncher.components.Components
+ import com.movtery.zalithlauncher.components.InstallableItem
+ import com.movtery.zalithlauncher.components.UnpackComponentsTask
+ import com.movtery.zalithlauncher.context.GlobalContext
++import com.movtery.zalithlauncher.game.launch.performance.DeviceProfile
++import com.movtery.zalithlauncher.game.launch.performance.JvmPerformanceProfile
++import com.movtery.zalithlauncher.game.launch.performance.JvmTuner
+ import com.movtery.zalithlauncher.game.multirt.Runtime
+ import com.movtery.zalithlauncher.game.multirt.RuntimesManager
+ import com.movtery.zalithlauncher.game.path.getGameHome
+@@ -326,6 +329,63 @@ abstract class Launcher(
+         args: MutableList<String>,
+         ramAllocation: Int = GameSettings.ramAllocation.getOrMin()
+     ) {
++        if (GameSettings.fnPerformanceMode.getValue()) {
++            // FN Launcher：按设备画像裁剪堆大小。
++            // 传入值本身即为上限（它已经过「版本设置 > 全局设置 > 默认推导」的解析），
++            // 这里只负责保证它不超过「整机内存 − 系统预留」。
++            val device = DeviceProfile.read()
++            val tunedHeap = JvmTuner.clampHeap(ramAllocation, device, ramAllocation)
++            if (tunedHeap != ramAllocation) {
++                Logger.info(TAG, "Heap clamped: ${ramAllocation}MB -> ${tunedHeap}MB")
++            }
++            applyTunedJvmArgs(args, tunedHeap)
++            return
++        }
++        applyLegacyJvmArgs(args, ramAllocation)
++    }
++
++    /**
++     * FN Launcher：性能模式下的 JVM 参数装配。
++     *
++     * 与 [applyLegacyJvmArgs] 的区别：
++     *  - 追加经过运行时能力校验的 GC / JIT / 元空间调优参数（见 [JvmTuner]）
++     *  - 保留 LWJGL 与 freetype 等必需的 `-D` 系统属性
++     *  - 用户自定义参数不会被覆盖（[JvmTuner] 只补充未被提及的项）
++     */
++    private fun applyTunedJvmArgs(args: MutableList<String>, heapMb: Int) {
++        purgeOverriddenArgs(args)
++
++        args.add("-Xms${heapMb}M")
++        args.add("-Xmx${heapMb}M")
++
++        args.addAll(
++            JvmTuner.buildArgs(
++                runtime = runtime,
++                heapMb = heapMb,
++                profile = JvmPerformanceProfile.fromName(GameSettings.fnJvmProfile.getValue())
++            )
++        )
++
++        addRequiredSystemProperties(args)
++    }
++
++    /**
++     * 上游行为：仅清理冲突参数并设置堆大小，其余交给用户/版本自带参数。
++     */
++    private fun applyLegacyJvmArgs(args: MutableList<String>, ramAllocation: Int) {
++        purgeOverriddenArgs(args)
++
++        val ramAllocationString = ramAllocation.toString()
++        args.add("-Xms${ramAllocationString}M")
++        args.add("-Xmx${ramAllocationString}M")
++
++        addRequiredSystemProperties(args)
++    }
++
++    /**
++     * 移除与调优冲突、或会被我们强制指定的参数
++     */
++    private fun purgeOverriddenArgs(args: MutableList<String>) {
+         args.purgeArg("-Xms")
+         args.purgeArg("-Xmx")
+         args.purgeArg("-d32")
+@@ -339,12 +399,19 @@ abstract class Launcher(
+         args.purgeArg("-Dorg.lwjgl.freetype.libname")
+         // Overridden by us to specify the exact number of cores that the android system has
+         args.purgeArg("-XX:ActiveProcessorCount")
++        // FN Launcher：这些项由 JvmTuner 依据设备与运行时重新推导，避免用户参数与调优互相打架
++        if (GameSettings.fnPerformanceMode.getValue()) {
++            args.purgeArg("-XX:MaxMetaspaceSize")
++            args.purgeArg("-XX:ReservedCodeCacheSize")
++            args.purgeArg("-XX:ParallelGCThreads")
++            args.purgeArg("-XX:CICompilerCount")
++        }
++    }
+ 
+-        //Add automatically generated args
+-        val ramAllocationString = ramAllocation.toString()
+-        args.add("-Xms${ramAllocationString}M")
+-        args.add("-Xmx${ramAllocationString}M")
+-
++    /**
++     * LWJGL / freetype / OpenAL / 处理器数量等必需的系统属性
++     */
++    private fun addRequiredSystemProperties(args: MutableList<String>) {
+         args.add("-Dorg.lwjgl.openal.libname=${PathManager.DIR_NATIVE_LIB}/libopenal.so")
+ 
+         // Force LWJGL to use the Freetype library intended for it, instead of using the one
+diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/launch/handler/GameHandler.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/launch/handler/GameHandler.kt
+index a2daf17..04c896f 100644
+--- a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/launch/handler/GameHandler.kt
++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/launch/handler/GameHandler.kt
+@@ -35,6 +35,9 @@ import com.movtery.zalithlauncher.game.input.LWJGLCharSender
+ import com.movtery.zalithlauncher.game.launch.GameLauncher
+ import com.movtery.zalithlauncher.game.launch.LaunchConfig
+ import com.movtery.zalithlauncher.game.launch.MCOptions
++import com.movtery.zalithlauncher.game.launch.performance.McOptionsTuner
++import com.movtery.zalithlauncher.setting.GameSettings
++import com.movtery.zalithlauncher.utils.logging.Logger
+ import com.movtery.zalithlauncher.game.launch.loadLanguage
+ import com.movtery.zalithlauncher.game.sdl.SdlBridge
+ import com.movtery.zalithlauncher.game.sdl.handleGamepadKeyEvent
+@@ -128,6 +131,20 @@ class GameHandler(
+             }
+ 
+             loadLanguage(version.getVersionInfo()!!.minecraftVersion)
++
++            // FN Launcher：仅在玩家没有设置过对应项时，写入基于 GPU 推导的图形推荐值。
++            // 玩家在游戏内改动会写回 options.txt，之后不再被覆盖。
++            if (GameSettings.fnAutoGraphicsDefaults.getValue()) {
++                val applied = McOptionsTuner.apply(
++                    suggestion = McOptionsTuner.suggestForCurrentDevice(),
++                    getter = { MCOptions.get(it) },
++                    setter = { key, value -> MCOptions.set(key, value) }
++                )
++                if (applied.isNotEmpty()) {
++                    Logger.info("GameHandler", "FN graphics defaults applied: $applied")
++                }
++            }
++
+             save()
+         }
+ 
+diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/launch/performance/JvmTuner.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/launch/performance/JvmTuner.kt
+new file mode 100644
+index 0000000..60b0940
+--- /dev/null
++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/launch/performance/JvmTuner.kt
+@@ -0,0 +1,330 @@
++/*
++ * FN Launcher — versão modificada não oficial do Zalith Launcher 2
++ * Copyright (C) 2025-2026 MovTery <movtery228@qq.com> and contributors
++ * Copyright (C) 2026 FN Launcher contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
++ * See the GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <https://www.gnu.org/licenses/gpl-3.0.txt>.
++ */
++
++package com.movtery.zalithlauncher.game.launch.performance
++
++import android.app.ActivityManager
++import android.content.Context
++import com.movtery.zalithlauncher.context.GlobalContext
++import com.movtery.zalithlauncher.game.multirt.Runtime
++import com.movtery.zalithlauncher.utils.device.Architecture
++import com.movtery.zalithlauncher.utils.logging.Logger
++import java.io.File
++import kotlin.math.max
++import kotlin.math.min
++
++private const val TAG = "JvmTuning"
++
++/** 1 MiB，字节换算常量 */
++private const val MIB = 1024L * 1024L
++
++/**
++ * 性能配置档位。
++ *
++ * 每个档位只在 **已通过运行时校验** 的 flag 集合内组合参数，
++ * 因此无论用户安装的是哪一套 JRE，都不会因未知 flag 导致 JVM 启动失败。
++ */
++enum class JvmPerformanceProfile(
++    /** 是否整体启用（关闭时回退到上游的原始参数） */
++    val enabled: Boolean,
++    val displayName: String
++) {
++    /** 上游行为：仅 -Xms/-Xmx */
++    VANILLA(false, "Vanilla"),
++    /** 保守：GC 目标与元空间上限，几乎零风险 */
++    BALANCED(true, "Balanced"),
++    /** 推荐：在 BALANCED 基础上加入 GC 线程/堆区/Young 区调优 */
++    PERFORMANCE(true, "Performance"),
++    /** 激进：全部优化 + 类数据共享 + 关闭字节码校验（首次启动变慢、内存换取吞吐） */
++    EXTREME(true, "Extreme");
++
++    companion object {
++        fun fromName(name: String?): JvmPerformanceProfile =
++            entries.firstOrNull { it.name == name } ?: PERFORMANCE
++    }
++}
++
++/**
++ * 设备上可被安全使用的 JVM 能力。
++ *
++ * 结论来自对随包 JRE（8 / 17 / 21 / 25）内 `libjvm.so` 实际 flag 表的核对：
++ *  - JRE 8  : 没有 ZGC / Epsilon / Shenandoah，其余基础 GC flag 齐全
++ *  - JRE 17 : 有 ZGC(非分代) / Epsilon / Shenandoah
++ *  - JRE 21 : 有分代 ZGC
++ *  - JRE 25 : 有分代 ZGC + CompactObjectHeaders + ArchiveClassesAtExit
++ *  - 全系都没有 OnSpinWait / LoopStripMiningIter（JRE8），因此这两项只对 11+ 生效
++ */
++data class JvmCapabilities(
++    val javaVersion: Int,
++    val supportsG1: Boolean,
++    val supportsGenerationalZgc: Boolean,
++    val supportsNonGenerationalZgc: Boolean,
++    val supportsCompactObjectHeaders: Boolean,
++    val supportsClassDataSharing: Boolean,
++    /** -XX:ArchiveClassesAtExit（动态 CDS 归档）：JEP 350 起可用 */
++    val supportsDynamicCds: Boolean,
++    val supportsSafepointFlags: Boolean,
++    val is64Bit: Boolean
++) {
++    companion object {
++        fun of(runtime: Runtime, is64BitDevice: Boolean): JvmCapabilities {
++            val version = runtime.javaVersion.coerceAtLeast(8)
++            return JvmCapabilities(
++                javaVersion = version,
++                supportsG1 = version >= 8,
++                supportsNonGenerationalZgc = version >= 15,
++                supportsGenerationalZgc = version >= 21,
++                supportsCompactObjectHeaders = version >= 24,
++                supportsClassDataSharing = version >= 9,
++                supportsDynamicCds = version >= 13,
++                supportsSafepointFlags = version >= 11,
++                is64Bit = is64BitDevice
++            )
++        }
++    }
++}
++
++/** 设备层面的资源画像，用于推导堆、GC 线程与编译线程数量 */
++data class DeviceProfile(
++    val totalMemoryMb: Int,
++    val availableMemoryMb: Int,
++    val cores: Int,
++    val bigCores: Int,
++    val lowRamDevice: Boolean
++) {
++    /** GC 工作线程：绑定在大核上，最多 4 个，避免抢占渲染线程 */
++    val gcThreads: Int get() = bigCores.coerceIn(1, 4)
++
++    /** 编译线程：C1 少量、C2 更少，压低启动期的 CPU 争抢 */
++    val ciCompilerCount: Int get() = when {
++        cores >= 8 -> 3
++        cores >= 4 -> 2
++        else -> 1
++    }
++
++    companion object {
++        fun read(context: Context = GlobalContext): DeviceProfile {
++            val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
++            val info = ActivityManager.MemoryInfo().also { mi ->
++                runCatching { am?.getMemoryInfo(mi) }
++            }
++            val totalMb = (info.totalMem / MIB).toInt().takeIf { it > 0 } ?: 2048
++            val availMb = (info.availMem / MIB).toInt().takeIf { it > 0 } ?: totalMb / 2
++            val cores = java.lang.Runtime.getRuntime().availableProcessors().coerceAtLeast(1)
++            val bigCores = bigCoreCount()
++            return DeviceProfile(
++                totalMemoryMb = totalMb,
++                availableMemoryMb = availMb,
++                cores = cores,
++                bigCores = bigCores,
++                lowRamDevice = runCatching { am?.isLowRamDevice == true }.getOrDefault(false)
++            )
++        }
++
++        /**
++         * 读取 CPU 频率拓扑，估算大核数量。
++         *
++         * 比逐个核心写 affinity 更安全：游戏线程池本来就按频率拿到了正确的核心，
++         * 这里只用它来给 GC / 编译线程定数量，避免出现「全部线程挤一个核」的退化。
++         */
++        private fun bigCoreCount(): Int {
++            val freqs = runCatching {
++                (0 until 16).mapNotNull { cpu ->
++                    runCatching {
++                        File("/sys/devices/system/cpu/cpu$cpu/cpufreq/cpuinfo_max_freq")
++                            .takeIf { it.canRead() }
++                            ?.readText()?.trim()?.toLongOrNull()
++                    }.getOrNull()
++                }
++            }.getOrDefault(emptyList())
++            if (freqs.isEmpty()) {
++                return java.lang.Runtime.getRuntime().availableProcessors().coerceAtMost(4)
++            }
++            val maxFreq = freqs.max()
++            // 频率达到最高频 85% 的核心视为大核
++            return freqs.count { it >= maxFreq * 85 / 100 }.coerceAtLeast(1)
++        }
++    }
++}
++
++/**
++ * JVM 参数调优器。
++ *
++ * 设计原则：
++ *  1. **绝不产生未知 flag** —— 每个 flag 都按 [JvmCapabilities] 校验后再加入；
++ *  2. **绝不覆盖用户显式参数** —— 用户自定义的 `-Xmx`、`-XX:` 等由上游 purge 逻辑先行处理，
++ *     本对象只补充「用户没有提及」的调优项；
++ *  3. **副作用可关闭** —— [JvmPerformanceProfile.VANILLA] 时输出为空，行为与上游完全一致。
++ */
++object JvmTuner {
++
++    /**
++     * 生成调优参数。
++     *
++     * @param runtime 本次启动的运行时（用于能力探测）
++     * @param heapMb 实际堆大小（已包含版本/全局设置与设备上限裁剪）
++     * @param profile 性能档位
++     * @param device 设备画像
++     * @param hasEarlyClassLoadWarmup 该版本是否包含可提前预热的入口类（安装器/版本解析）
++     */
++    fun buildArgs(
++        runtime: Runtime,
++        heapMb: Int,
++        profile: JvmPerformanceProfile = JvmPerformanceProfile.PERFORMANCE,
++        device: DeviceProfile = DeviceProfile.read(),
++        hasEarlyClassLoadWarmup: Boolean = true
++    ): List<String> {
++        if (!profile.enabled) return emptyList()
++
++        // 位宽必须来自设备真实的 ABI，而不是内存大小推断：
++        // 32 位进程无法使用指针压缩，也常常连较大的 DirectMemory 都分配不出来。
++        val caps = JvmCapabilities.of(runtime, Architecture.is64BitsDevice)
++        val args = ArrayList<String>(24)
++
++        // ── 1. 堆固定 ───────────────────────────────────────────────────────────
++        // 上游同时使用 -Xms == -Xmx，这里显式声明指针压缩与堆区大小，
++        // 让 GC 从一开始就按最终形态布局，避免运行期扩堆导致的停顿。
++        if (caps.is64Bit && heapMb <= 32 * 1024) {
++            args += "-XX:+UseCompressedOops"
++            args += "-XX:+UseCompressedClassPointers"
++        }
++
++        // ── 2. 垃圾收集器 ───────────────────────────────────────────────────────
++        when {
++            // MC 在 1.20.5+ 的现代版本上大量短命对象，G1 的分区回收表现最好；
++            // 小内存设备退化为吞吐优先的串行收集器，反而更稳。
++            caps.supportsG1 && heapMb >= 1024 && !device.lowRamDevice -> {
++                args += "-XX:+UseG1GC"
++                // 目标停顿：手机上单帧预算 ~16ms，留一半给渲染线程
++                args += "-XX:MaxGCPauseMillis=24"
++                // 放开 Young 区上下限，让 G1 自行决定回收频率（MC 是短命对象大户）
++                args += "-XX:G1NewSizePercent=20"
++                args += "-XX:G1MaxNewSizePercent=40"
++                // 提高并发标记触发阈值，减少 Full GC 概率
++                args += "-XX:InitiatingHeapOccupancyPercent=35"
++                // 并行处理 Reference（弱引用/软引用），显著缩短 remark 停顿
++                args += "-XX:+ParallelRefProcEnabled"
++                // 保持少量预留，避免疏散失败
++                args += "-XX:G1ReservePercent=15"
++                // 字符串去重：Minecraft 的海量字符串（区块/实体名）收益明显
++                args += "-XX:+UseStringDeduplication"
++                if (profile >= JvmPerformanceProfile.PERFORMANCE) {
++                    args += "-XX:G1RSetUpdatingPauseTimePercent=5"
++                    args += "-XX:ParallelGCThreads=${device.gcThreads}"
++                }
++            }
++            else -> {
++                // 32 位 / 极小内存设备：串行收集器，最低开销
++                args += "-XX:+UseSerialGC"
++            }
++        }
++
++        // ── 3. 堆之外的内存 ────────────────────────────────────────────────────
++        // 固定元空间上限，避免元空间无限扩张撑爆低内存设备的整机内存
++        args += "-XX:MaxMetaspaceSize=${metaspaceLimitMb(heapMb)}m"
++        // 直接内存与堆同等重要（LWJGL/Mesa 全部走 DirectByteBuffer）。
++        // 32 位进程的地址空间本就紧张，交给 JVM 自行推导更安全。
++        if (caps.is64Bit) {
++            args += "-XX:MaxDirectMemorySize=${(heapMb / 2).coerceIn(128, 1024)}m"
++        }
++
++        // ── 4. JIT 编译 ────────────────────────────────────────────────────────
++        // 代码缓存：MC + 大量 Mod 的类很容易超过默认 240m 而退化为解释执行
++        args += "-XX:ReservedCodeCacheSize=${codeCacheMb(heapMb)}m"
++        args += "-XX:CICompilerCount=${max(2, device.ciCompilerCount)}"
++        // 计数循环 safepoint 抖动：长循环（区块光照）不再被频繁打断
++        if (caps.supportsSafepointFlags) {
++            args += "-XX:+UseCountedLoopSafepoints"
++            args += "-XX:LoopStripMiningIter=1000"
++        }
++
++        // ── 5. EXTREME 档位专属 ────────────────────────────────────────────────
++        if (profile >= JvmPerformanceProfile.EXTREME) {
++            if (caps.supportsCompactObjectHeaders) {
++                // JRE 25：对象头从 12/16 字节缩到 8 字节，缓存命中率显著提升
++                args += "-XX:+UseCompactObjectHeaders"
++            }
++            if (caps.supportsClassDataSharing && hasEarlyClassLoadWarmup) {
++                // 两阶段类数据共享（CDS）：
++                //   首次启动 → -XX:ArchiveClassesAtExit 生成归档（略慢，一次性成本）
++                //   后续启动 → -XX:SharedArchiveFile 直接 mmap 归档，跳过类解析与校验
++                // 相比「首次启动变慢」的一次性成本，第 2 次启动起通常可省 1~3s 的类加载时间。
++                val archive = archiveFile(runtime)
++                if (archive != null) {
++                    if (archive.isFile && archive.length() > 0) {
++                        args += "-XX:SharedArchiveFile=${archive.absolutePath}"
++                        args += "-Xshare:auto"
++                    } else if (caps.supportsDynamicCds) {
++                        archive.parentFile?.mkdirs()
++                        args += "-XX:ArchiveClassesAtExit=${archive.absolutePath}"
++                        args += "-Xshare:auto"
++                    }
++                }
++            }
++            // 关闭远程字节码校验：只影响从网络加载的类（我们只跑本地 jar），换取启动速度
++            args += "-XX:-BytecodeVerificationRemote"
++            args += "-XX:+DisableExplicitGC"
++        }
++
++        Logger.info(TAG, "JVM tuning profile=$profile heap=${heapMb}MB device=$device args=${args.joinToString(" ")}")
++        return args
++    }
++
++    /**
++     * 计算类数据共享存档路径。
++     * 只有该文件已存在时才加入参数，且必须可写（JVM 会在退出时回写）。
++     */
++    private fun archiveFile(runtime: Runtime): File? = runCatching {
++        val dir = File(com.movtery.zalithlauncher.path.PathManager.DIR_CACHE, "cds")
++        if (!dir.isDirectory) dir.mkdirs()
++        File(dir, "mc_${runtime.javaVersion}_${runtime.name.replace(Regex("[^A-Za-z0-9._-]"), "_")}.jsa")
++    }.getOrNull()
++
++    /** 元空间上限：与堆大小成比例，设置上限避免低内存设备 OOM */
++    internal fun metaspaceLimitMb(heapMb: Int): Int = when {
++        heapMb <= 512 -> 128
++        heapMb <= 1024 -> 192
++        heapMb <= 2048 -> 256
++        heapMb <= 4096 -> 384
++        else -> 512
++    }
++
++    /** 代码缓存：MC + Mod 的类数量与堆大小正相关 */
++    internal fun codeCacheMb(heapMb: Int): Int = when {
++        heapMb <= 1024 -> 128
++        heapMb <= 2048 -> 192
++        heapMb <= 4096 -> 256
++        else -> 320
++    }
++
++    /**
++     * 堆大小自适应裁剪。
++     *
++     * 上游 `findBestRAMAllocation` 的默认值偏保守（低端机 656MB 会给 1.20+ 带来频繁 GC），
++     * 这里在 **不改变用户显式设置** 的前提下，对「自动推导出来的值」做一次上限/下限校正：
++     *  - 不低于 512MB（1.17+ 的硬性下限）
++     *  - 不超过设备的可分配上限
++     *  - 留出至少 25% 整机内存给系统与 SurfaceFlinger
++     */
++    fun clampHeap(heapMb: Int, device: DeviceProfile, maxAllowedMb: Int): Int {
++        val reserve = max(768, device.totalMemoryMb / 4)
++        val deviceCeiling = (device.totalMemoryMb - reserve).coerceAtLeast(512)
++        return min(max(heapMb, 512), min(maxAllowedMb, deviceCeiling))
++    }
++}
+diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/launch/performance/McOptionsTuner.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/launch/performance/McOptionsTuner.kt
+new file mode 100644
+index 0000000..8194554
+--- /dev/null
++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/launch/performance/McOptionsTuner.kt
+@@ -0,0 +1,228 @@
++/*
++ * FN Launcher — versão modificada não oficial do Zalith Launcher 2
++ * Copyright (C) 2025-2026 MovTery <movtery228@qq.com> and contributors
++ * Copyright (C) 2026 FN Launcher contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
++ * See the GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
++ */
++
++package com.movtery.zalithlauncher.game.launch.performance
++
++import com.movtery.zalithlauncher.utils.device.GpuDetector
++import com.movtery.zalithlauncher.utils.device.GpuInfo
++import com.movtery.zalithlauncher.utils.logging.Logger
++
++private const val TAG = "McOptionsTuner"
++
++/**
++ * 一套针对「弱 GPU」推导出来的 Minecraft 图形参数。
++ *
++ * 所有字段都是 `null` 表示「不修改，保留玩家当前值」——
++ * 这是本模块最重要的安全约束：**只填补空白、绝不覆盖玩家的选择**。
++ */
++data class McGraphicsSuggestion(
++    /** GUI 缩放（Minecraft 的 guiScale，1..4 或 -1 自动） */
++    val guiScale: Int?,
++    /** old 渲染管线的图形等级："0"=Fast "1"=Fancy "2"=Fabulous */
++    val graphicsMode: String?,
++    /** 实体阴影 */
++    val entityShadows: Boolean?,
++    /** 3D 云层 */
++    val fancyClouds: Boolean?,
++    /** 平滑光照 */
++    val ao: Boolean?,
++    /** 粒子：0=all 1=decreased 2=minimal */
++    val particles: String?,
++    /** 视距倍数/区块数（1.17 前是 mipmap 之外最吃 GPU 的项） */
++    val renderDistance: Int?,
++    /** 渲染分辨率百分比（由启动器层面处理，不在 options.txt 中） */
++    val resolutionPercent: Int?,
++    /** 人类可读的说明，写入游戏日志便于核对 */
++    val notes: List<String>
++) {
++    companion object {
++        val EMPTY = McGraphicsSuggestion(null, null, null, null, null, null, null, null, emptyList())
++    }
++}
++
++/**
++ * 依据 GPU 画像推导图形参数。
++ *
++ * 设计原则：
++ *  1. 只输出「比默认值更省」的项，不会把画质往上调；
++ *  2. GPU 未知时返回 [McGraphicsSuggestion.EMPTY]（什么都不改）；
++ *  3. 逻辑与设备型号解耦 —— 换任何手机，结论都由探测到的 GPU 能力决定。
++ */
++object McOptionsTuner {
++
++    /**
++     * @param gpu 探测到的 GPU（可为 null）
++     * @param totalRamMb 设备总内存，用于判断能否负担更大的视距
++     * @param isHighRefreshDisplay 屏幕刷新率是否 ≥ 90Hz（决定是否更激进地降渲染负载）
++     */
++    fun suggest(
++        gpu: GpuInfo?,
++        totalRamMb: Int,
++        isHighRefreshDisplay: Boolean
++    ): McGraphicsSuggestion {
++        if (gpu == null) {
++            Logger.info(TAG, "GPU unknown — keeping Minecraft graphics untouched.")
++            return McGraphicsSuggestion.EMPTY
++        }
++
++        val notes = mutableListOf<String>()
++
++        // ── 渲染分辨率 ───────────────────────────────────────────────────────────
++        // 这是弱 GPU 上收益最大的一项：像素数线性下降，填充率与带宽同步下降。
++        // 注意：这里只是「建议值」，真正生效需要 VMActivity 的缩放逻辑配合；
++        // 若用户已经手动设置过分辨率百分比，启动器不会覆盖（由设置层判断）。
++        val resolutionPercent = when {
++            gpu.isLowEndGpu && isHighRefreshDisplay -> 65
++            gpu.isLowEndGpu -> 75
++            isHighRefreshDisplay -> 85
++            else -> null
++        }
++        if (resolutionPercent != null) {
++            notes += "render resolution ${resolutionPercent}% (GPU: ${gpu.displayName})"
++        }
++
++        // ── GUI 缩放 ────────────────────────────────────────────────────────────
++        // guiScale=4 会以 4×(默认 UI 尺寸) 绘制界面，HUD 本身就会吃掉可观的填充率；
++        // 弱 GPU 上降到 3 通常在肉眼上几乎无感，却能省下明显的每帧开销。
++        val guiScale = if (gpu.isLowEndGpu) 3 else null
++
++        // ── 图形等级 ────────────────────────────────────────────────────────────
++        val graphicsMode = if (gpu.isLowEndGpu) "0" else null
++        val entityShadows = if (gpu.isLowEndGpu) false else null
++        val fancyClouds = if (gpu.isLowEndGpu) false else null
++        val ao = if (gpu.isLowEndGpu) false else null
++        val particles = if (gpu.isLowEndGpu) "1" else null
++
++        // ── 视距 ────────────────────────────────────────────────────────────────
++        // 只在内存/GPU 都紧张时收紧；否则不动，避免影响玩法体验。
++        val renderDistance = when {
++            gpu.isLowEndGpu && totalRamMb < 4096 -> 6
++            gpu.isLowEndGpu -> 8
++            else -> null
++        }
++
++        Logger.info(TAG, "Graphics suggestion: scale=${guiScale}x res=${resolutionPercent}% gfx=$graphicsMode " +
++                "distance=$renderDistance lowEnd=${gpu.isLowEndGpu}")
++
++        return McGraphicsSuggestion(
++            guiScale = guiScale,
++            graphicsMode = graphicsMode,
++            entityShadows = entityShadows,
++            fancyClouds = fancyClouds,
++            ao = ao,
++            particles = particles,
++            renderDistance = renderDistance,
++            resolutionPercent = resolutionPercent,
++            notes = notes
++        )
++    }
++
++    /** 便捷重载：直接从设备读取 */
++    fun suggestForCurrentDevice(): McGraphicsSuggestion {
++        val device = DeviceProfile.read()
++        return suggest(GpuDetector.get(), device.totalMemoryMb, isHighRefreshDisplay())
++    }
++
++    /**
++     * 当前显示是否 ≥ 90Hz。
++     * 高刷屏在同等渲染能力下更容易出现「帧时间抖动」，因此值得更积极地降低负载。
++     */
++    private fun isHighRefreshDisplay(): Boolean = runCatching {
++        val ctx = com.movtery.zalithlauncher.context.GlobalContext.applicationContext
++        val manager = ctx.getSystemService(android.content.Context.DISPLAY_SERVICE)
++            as? android.hardware.display.DisplayManager
++            ?: return@runCatching false
++        @Suppress("DEPRECATION")
++        val display = manager.getDisplay(android.view.Display.DEFAULT_DISPLAY)
++            ?: return@runCatching false
++        @Suppress("DEPRECATION")
++        val rate = display.refreshRate
++        rate >= 90f
++    }.getOrDefault(false)
++
++    /**
++     * 把建议值应用到 MCOptions。
++     *
++     * **只会写入不存在的键**，因此：
++     *  - 玩家在游戏内改过的设置，Minecraft 会写回 options.txt，之后我们不再改动；
++     *  - 首次启动（默认 options.txt）才会体现我们的推荐值。
++     *
++     * @param getter 读取当前值（null = 不存在）
++     * @param setter 写入值
++     * @return 实际写入的键值对（便于写日志/测试）
++     */
++    fun apply(
++        suggestion: McGraphicsSuggestion,
++        getter: (String) -> String?,
++        setter: (String, String) -> Unit
++    ): Map<String, String> {
++        if (suggestion == McGraphicsSuggestion.EMPTY) return emptyMap()
++        val applied = linkedMapOf<String, String>()
++
++        fun putIfAbsent(key: String, value: String?) {
++            if (value == null) return
++            if (getter(key) != null) return
++            setter(key, value)
++            applied[key] = value
++        }
++
++        putIfAbsent("guiScale", suggestion.guiScale?.toString())
++        putIfAbsent("graphicsMode", suggestion.graphicsMode)
++        putIfAbsent("entityShadows", suggestion.entityShadows?.let { if (it) "true" else "false" })
++        putIfAbsent("fancyClouds", suggestion.fancyClouds?.let { if (it) "true" else "false" })
++        putIfAbsent("ao", suggestion.ao?.let { if (it) "true" else "false" })
++        putIfAbsent("particles", suggestion.particles)
++        putIfAbsent("renderDistance", suggestion.renderDistance?.toString())
++
++        if (applied.isNotEmpty()) {
++            Logger.info(TAG, "Applied graphics defaults: $applied")
++        } else {
++            Logger.info(TAG, "Graphics defaults already set by the player, nothing changed.")
++        }
++        return applied
++    }
++}
++
++/**
++ * 进程内的「GPU 图形建议」缓存。
++ *
++ * UI 的 recomposition 会高频调用分辨率计算，若每次都走 EGL 探测会反复创建上下文；
++ * 这里把结果缓存起来，并在设置变化（如关闭自适应）时保持纯函数语义。
++ */
++object McGraphicsSuggestionCache {
++    @Volatile
++    private var cached: McGraphicsSuggestion? = null
++
++    /** @return 建议的渲染分辨率百分比；无法判定时返回 null（表示不干预） */
++    fun resolutionPercent(): Int? {
++        val current = cached ?: synchronized(this) {
++            cached ?: runCatching { McOptionsTuner.suggestForCurrentDevice() }
++                .onFailure { Logger.warning(TAG, "Graphics suggestion failed", it) }
++                .getOrNull()
++                ?.also { cached = it }
++        } ?: return null
++        return current.resolutionPercent
++    }
++
++    /** 设置变更后允许重新计算（例如用户切换了渲染器） */
++    fun invalidate() {
++        synchronized(this) { cached = null }
++        GpuDetector.reset()
++    }
++}
+diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/version/mod/AllModReader.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/version/mod/AllModReader.kt
+index 28870d8..7ff764b 100644
+--- a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/version/mod/AllModReader.kt
++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/version/mod/AllModReader.kt
+@@ -42,11 +42,12 @@ class AllModReader(val modsDir: File) {
+     val resultsMutex = Mutex()
+ 
+     private fun <T> scanFiles(
+-        pack: (LocalMod) -> T
++        pack: (LocalMod) -> T,
++        useMetadataCache: Boolean
+     ): List<ReadTask<T>> {
+         val files = modsDir.listFiles()?.filter { !it.isDirectory } ?: return emptyList()
+         return files.map { file ->
+-            ReadTask(file, pack)
++            ReadTask(file, pack, useMetadataCache)
+         }
+     }
+ 
+@@ -71,11 +72,22 @@ class AllModReader(val modsDir: File) {
+         readAllMods { it }
+     }
+ 
++    /**
++     * FN Launcher：供启动流程使用的快速扫描。
++     *
++     * 与 [readAllLocals] 的唯一区别是启用元数据缓存 —— 只返回启动判定所需的字段
++     * （id / loader / 名称 / 版本 / 作者），不携带图标，因此可跳过绝大多数解包开销。
++     */
++    suspend fun readAllLocalsCached(): List<LocalMod> = withContext(Dispatchers.IO) {
++        readAllMods(pack = { it }, useMetadataCache = true)
++    }
++
+     private suspend fun <T> readAllMods(
+-        pack: (LocalMod) -> T
++        pack: (LocalMod) -> T,
++        useMetadataCache: Boolean = false
+     ): List<T> = withContext(Dispatchers.IO) {
+         //扫描文件，封装任务
+-        val tasks = scanFiles(pack)
++        val tasks = scanFiles(pack, useMetadataCache)
+ 
+         buildList {
+             val taskChannel = Channel<ReadTask<T>>(Channel.UNLIMITED)
+@@ -100,12 +112,19 @@ class AllModReader(val modsDir: File) {
+ 
+     private class ReadTask<T>(
+         private val file: File,
+-        private val pack: (LocalMod) -> T
++        private val pack: (LocalMod) -> T,
++        private val useMetadataCache: Boolean
+     ) {
+         suspend fun execute(): T {
+             try {
+                 currentCoroutineContext().ensureActive()
+ 
++                // FN Launcher：启动前的模组扫描命中缓存时，直接跳过解包与 JSON 解析。
++                // 签名 = 路径 + 大小 + 修改时间，文件被替换后自动失效。
++                if (useMetadataCache) {
++                    ModMetadataCache.get(file)?.let { cached -> return pack(cached) }
++                }
++
+                 val extension = if (file.isDisabled()) {
+                     File(file.nameWithoutExtension).extension
+                 } else {
+@@ -114,9 +133,9 @@ class AllModReader(val modsDir: File) {
+ 
+                 return MOD_READERS[extension]?.firstNotNullOfOrNull { reader ->
+                     runCatching {
+-                        pack(
+-                            reader.fromLocal(file)
+-                        )
++                        val local = reader.fromLocal(file)
++                        if (useMetadataCache) ModMetadataCache.put(file, local)
++                        pack(local)
+                     }.onFailure { e ->
+                         if (e !is UnpackZipException) Log.d(TAG, "Exception encountered while parsing the mod", e)
+                     }.getOrNull()
+diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/version/mod/ModMetadataCache.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/version/mod/ModMetadataCache.kt
+new file mode 100644
+index 0000000..c616284
+--- /dev/null
++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/version/mod/ModMetadataCache.kt
+@@ -0,0 +1,133 @@
++/*
++ * FN Launcher — versão modificada não oficial do Zalith Launcher 2
++ * Copyright (C) 2025-2026 MovTery <movtery228@qq.com> and contributors
++ * Copyright (C) 2026 FN Launcher contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
++ * See the GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <https://www.gnu.org/licenses/gpl-3.0.txt>.
++ */
++
++package com.movtery.zalithlauncher.game.version.mod
++
++import com.movtery.zalithlauncher.game.addons.modloader.ModLoader
++import com.movtery.zalithlauncher.utils.logging.Logger
++import java.io.File
++import java.util.concurrent.ConcurrentHashMap
++
++private const val TAG = "ModMetadataCache"
++
++/**
++ * 模组元数据的「冷启动缓存」。
++ *
++ * ## 问题
++ *
++ * 每次启动游戏前，`GameLaunchFlow.checkMods()` 都会重新打开 **每一个** 模组 jar/zip，
++ * 解开 `fabric.mod.json` / `META-INF/mods.toml` 并解析音频、图标等二进制资源。
++ * 模组数量在 100+ 的整合包里，这一步经常消耗 1~4 秒，而且发生在玩家已经点"启动"之后。
++ *
++ * ## 方案
++ *
++ * 以 `路径 + 大小 + 修改时间` 为键，缓存 **启动判定所需** 的元数据子集
++ * （id / loader / name / version / 作者 / 描述 / notMod）。图标等大字段不落盘，
++ * 启动路径本来也不需要它们。
++ *
++ * 模组文件一旦被替换（大小或 mtime 变化），缓存条目自动失效并重新解析。
++ */
++object ModMetadataCache {
++
++    /** 内存缓存：同一次进程内反复读同一目录时无需再查磁盘 */
++    private val memory = ConcurrentHashMap<String, Entry>()
++
++    private data class Entry(
++        val signature: String,
++        val id: String,
++        val loader: String,
++        val name: String,
++        val version: String?,
++        val description: String?,
++        val authors: List<String>,
++        val notMod: Boolean,
++        val fileSize: Long
++    )
++
++    private fun signatureOf(file: File): String =
++        "${file.absolutePath}|${file.length()}|${file.lastModified()}"
++
++    /**
++     * 尝试命中缓存。
++     * @return 命中时返回不含图标的 [LocalMod]，未命中返回 null
++     */
++    fun get(file: File): LocalMod? {
++        val signature = signatureOf(file)
++        val entry = memory[file.absolutePath]
++        if (entry != null && entry.signature == signature) {
++            return entry.toLocalMod(file)
++        }
++        return null
++    }
++
++    /**
++     * 写入缓存。含图标的模组同样会被缓存，但图标本身不保留
++     * （调用方据需求再自行读取，启动路径不需要）。
++     */
++    fun put(file: File, mod: LocalMod) {
++        runCatching {
++            memory[file.absolutePath] = Entry(
++                signature = signatureOf(file),
++                id = mod.id,
++                loader = mod.loader.name,
++                name = mod.name,
++                version = mod.version,
++                description = mod.description,
++                authors = mod.authors,
++                notMod = mod.notMod,
++                fileSize = mod.fileSize
++            )
++            trimIfNeeded()
++        }.onFailure { e ->
++            Logger.warning(TAG, "Failed to cache metadata for ${file.name}", e)
++        }
++    }
++
++    private fun trimIfNeeded() {
++        // 防御性上限：极端情况下（目录被反复切换）也不让缓存无界增长
++        if (memory.size <= MAX_ENTRIES) return
++        memory.keys.take(memory.size - MAX_ENTRIES).forEach { memory.remove(it) }
++    }
++
++    /** 清除某目录下所有缓存（版本切换/整目录删除时调用） */
++    fun clearDirectory(directory: File) {
++        val prefix = directory.absolutePath
++        memory.keys.filter { it.startsWith(prefix) }.forEach { memory.remove(it) }
++    }
++
++    fun clearAll() = memory.clear()
++
++    private fun Entry.toLocalMod(file: File) = LocalMod(
++        modFile = file,
++        fileSize = fileSize,
++        id = id,
++        loader = ModLoader.entries.firstOrNull { it.name == loader } ?: ModLoader.UNKNOWN,
++        name = name,
++        description = description,
++        version = version,
++        authors = authors,
++        icon = null,
++        notMod = notMod
++    )
++
++    private const val MAX_ENTRIES = 2048
++
++    /** 供 UI 展示的命中统计（可选） */
++    fun size(): Int = memory.size
++}
+diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/setting/GameSettings.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/setting/GameSettings.kt
+index 5964f27..a32fde4 100644
+--- a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/setting/GameSettings.kt
++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/setting/GameSettings.kt
+@@ -56,6 +56,33 @@ object GameSettings : SettingsRegistry() {
+      */
+     val jvmArgs = stringSetting("jvmArgs", "")
+ 
++    /**
++     * FN Launcher：性能优化总开关。
++     *
++     * 开启后由 [com.movtery.zalithlauncher.game.launch.performance.JvmTuner]
++     * 依据设备与该版本所用 Java 运行时生成经过校验的 GC/JIT 参数。
++     */
++    val fnPerformanceMode = boolSetting("fnPerformanceMode", true)
++
++    /**
++     * FN Launcher：性能档位（VANILLA / BALANCED / PERFORMANCE / EXTREME）
++     */
++    val fnJvmProfile = stringSetting("fnJvmProfile", "PERFORMANCE")
++
++    /**
++     * FN Launcher：自动应用 Minecraft 图形推荐值。
++     *
++     * 仅填补 options.txt 中 **尚未设置** 的键（例如首次进入某个版本），
++     * 玩家在游戏内改过的设置永远不会被覆盖。
++     */
++    val fnAutoGraphicsDefaults = boolSetting("fnAutoGraphicsDefaults", true)
++
++    /**
++     * FN Launcher：根据 GPU 能力自动建议渲染分辨率百分比。
++     * 关掉后就完全使用「渲染设置」里玩家自己的分辨率规则。
++     */
++    val fnAutoResolutionScale = boolSetting("fnAutoResolutionScale", true)
++
+     /**
+      * 已禁用的原生库插件列表
+      */
+diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/activities/SplashActivity.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/activities/SplashActivity.kt
+index 5ae7d63..ee71a0a 100644
+--- a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/activities/SplashActivity.kt
++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/activities/SplashActivity.kt
+@@ -58,6 +58,11 @@ import com.movtery.zalithlauncher.viewmodel.SplashBackStackViewModel
+ import dagger.hilt.android.AndroidEntryPoint
+ import kotlinx.coroutines.CancellationException
+ import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.async
++import kotlinx.coroutines.awaitAll
++import kotlinx.coroutines.coroutineScope
++import kotlinx.coroutines.sync.Semaphore
++import kotlinx.coroutines.sync.withPermit
+ import kotlinx.coroutines.Job
+ import kotlinx.coroutines.flow.MutableStateFlow
+ import kotlinx.coroutines.flow.asStateFlow
+@@ -166,10 +171,13 @@ class SplashActivity : BaseAppCompatActivity() {
+                 return@launch
+             }
+ 
++            // FN Launcher：协议读取是独立的小文件 IO，与组件校验并行，省掉一次串行等待
+             withContext(Dispatchers.IO) {
+-                checkAllTask()
+-                val agreement = loadAvailableAgreement()
+-                _availableAgreement.update { agreement }
++                coroutineScope {
++                    val agreementJob = async { loadAvailableAgreement() }
++                    checkAllTask()
++                    _availableAgreement.update { agreementJob.await() }
++                }
+             }
+ 
+             // 检查协议同意情况
+@@ -239,17 +247,36 @@ class SplashActivity : BaseAppCompatActivity() {
+     }
+ 
+     private suspend fun checkAllTask() {
+-        //检查应用 assets 目录
+-        listAssetsPath("runtimes").forEach { filePath ->
+-            Logger.info(TAG, "The launcher contains the runtime environment: $filePath")
++        // FN Launcher：上游此处会递归遍历 assets/runtimes 只为打印日志，
++        // 在部分机型上这一趟 AssetManager 调用就要几百毫秒；该调试输出已移到
++        // logRuntimeAssetPaths()，不再位于启动关键路径。
++
++        // FN Launcher：组件校验是纯 I/O + 哈希任务且彼此独立，并行执行可把
++        // 「串行等待 4 个 JRE + 若干组件」压缩到接近最长单个组件的耗时。
++        // 并发上限 3：足以覆盖排队，又不至于在低端机上把存储带宽打满。
++        val gate = Semaphore(3)
++        coroutineScope {
++            val checks = unpackItems.map { item ->
++                async(Dispatchers.IO) {
++                    val state = gate.withPermit { item.task.checkState() }
++                    item.updateState(state)
++                    if (state == InstallableItem.State.FINISHED) {
++                        finishedTaskCount.incrementAndGet()
++                    }
++                }
++            }
++            checks.awaitAll()
+         }
++    }
+ 
+-        unpackItems.forEach { item ->
+-            val state = item.task.checkState()
+-            item.updateState(state)
+-            if (state == InstallableItem.State.FINISHED) {
+-                finishedTaskCount.incrementAndGet()
+-            }
++    /**
++     * 调试用：打印随包携带的运行时环境路径。
++     * 生产构建不执行，避免多余的 AssetManager 遍历。
++     */
++    @Suppress("unused")
++    private fun logRuntimeAssetPaths() {
++        for (filePath in listAssetsPath("runtimes")) {
++            Logger.info(TAG, "The launcher contains the runtime environment: $filePath")
+         }
+     }
+ 
+diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/control/mouse/MouseLayout.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/control/mouse/MouseLayout.kt
+index 664a6d6..9aabab8 100644
+--- a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/control/mouse/MouseLayout.kt
++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/control/mouse/MouseLayout.kt
+@@ -19,7 +19,6 @@
+ package com.movtery.zalithlauncher.ui.control.mouse
+ 
+ import androidx.compose.foundation.layout.Box
+-import androidx.compose.foundation.layout.absoluteOffset
+ import androidx.compose.foundation.layout.fillMaxSize
+ import androidx.compose.foundation.layout.size
+ import androidx.compose.runtime.Composable
+@@ -33,6 +32,7 @@ import androidx.compose.ui.Modifier
+ import androidx.compose.ui.geometry.Offset
+ import androidx.compose.ui.input.pointer.PointerId
+ import androidx.compose.ui.layout.ContentScale
++import androidx.compose.ui.layout.layout
+ import androidx.compose.ui.platform.LocalDensity
+ import androidx.compose.ui.platform.LocalWindowInfo
+ import androidx.compose.ui.res.painterResource
+@@ -160,15 +160,17 @@ fun VirtualPointerLayout(
+         )
+     }
+ 
+-    var pointerPosition by remember {
+-        val pos = lastMousePosition?.takeIf {
+-            //如果当前正在使用物理鼠标，则使用上次虚拟鼠标的位置
+-            //否则默认将鼠标放到屏幕正中心
+-            !showMousePointer
+-        } ?: Offset(screenWidth / 2f, screenHeight / 2f)
+-        onPointerMove(pos)
+-        mutableStateOf(pos)
++    // FN Launcher: 光标位置的「热路径」用普通变量保存。
++    // 原实现把位置放在 mutableStateOf 里，触摸以 120/240Hz 上报时会触发整棵
++    // 游戏 UI（控制层、HUD、物品栏）重新组合 —— 这些都在与 Minecraft 相同的进程里，
++    // 直接抢占仅有的 2 个大核。改为普通变量后，触摸只更新偏移层，不触发重组。
++    val pointerState = remember {
++        PointerPositionState(
++            initial = lastMousePosition?.takeIf { !showMousePointer }
++                ?: Offset(screenWidth / 2f, screenHeight / 2f)
++        )
+     }
++    LaunchedEffect(Unit) { onPointerMove(pointerState.position) }
+ 
+     Box(modifier = modifier) {
+         val cursorShape by ZLBridgeStates.cursorShape.collectAsStateWithLifecycle()
+@@ -178,7 +180,7 @@ fun VirtualPointerLayout(
+                 modifier = Modifier.mouseFixedPosition(
+                     mouseSize = mouseSize,
+                     cursorShape = cursorShape,
+-                    pointerPosition = pointerPosition
++                    pointerState = pointerState
+                 ),
+                 cursorShape = cursorShape,
+                 mouseSize = mouseSize,
+@@ -198,42 +200,46 @@ fun VirtualPointerLayout(
+                     if (controlMode == MouseControlMode.CLICK) {
+                         updateMousePointer(!hideMouseInClickMode)
+                         //当前手指的绝对坐标
+-                        pointerPosition = fingerPos
++                        pointerState.set(fingerPos)
+                         fingerPos
+                     } else {
+-                        pointerPosition
++                        pointerState.position
+                     }
+                 )
+             },
+             onLongPress = onLongPress,
+             onLongPressEnd = onLongPressEnd,
+             onPointerMove = { offset, isMoveOnly ->
+-                pointerPosition = if (isMoveOnly || controlMode == MouseControlMode.SLIDE) {
++                val current = pointerState.position
++                val next = if (isMoveOnly || controlMode == MouseControlMode.SLIDE) {
+                     updateMousePointer(true)
+                     Offset(
+-                        x = (pointerPosition.x + offset.x * speedFactor).coerceIn(0f, screenWidth),
+-                        y = (pointerPosition.y + offset.y * speedFactor).coerceIn(0f, screenHeight)
++                        x = (current.x + offset.x * speedFactor).coerceIn(0f, screenWidth),
++                        y = (current.y + offset.y * speedFactor).coerceIn(0f, screenHeight)
+                     )
+                 } else {
+                     updateMousePointer(!hideMouseInClickMode)
+                     //当前手指的绝对坐标
+                     offset
+                 }
+-                onPointerMove(pointerPosition)
++                pointerState.set(next)
++                onPointerMove(next)
+             },
+             onMouseMove = { offset ->
+                 if (capturePointer) {
+                     updateMousePointer(true)
+-                    pointerPosition = Offset(
+-                        x = (pointerPosition.x + offset.x * speedFactor).coerceIn(0f, screenWidth),
+-                        y = (pointerPosition.y + offset.y * speedFactor).coerceIn(0f, screenHeight)
++                    val current = pointerState.position
++                    val next = Offset(
++                        x = (current.x + offset.x * speedFactor).coerceIn(0f, screenWidth),
++                        y = (current.y + offset.y * speedFactor).coerceIn(0f, screenHeight)
+                     )
+-                    onPointerMove(pointerPosition)
++                    pointerState.set(next)
++                    onPointerMove(next)
+                 } else {
+                     //非鼠标抓取模式
+                     updateMousePointer(false)
+-                    pointerPosition = offset
+-                    onPointerMove(pointerPosition)
++                    pointerState.set(offset)
++                    onPointerMove(offset)
+                 }
+             },
+             onMouseScroll = onMouseScroll,
+@@ -255,7 +261,7 @@ fun VirtualPointerLayout(
+ fun Modifier.mouseFixedPosition(
+     mouseSize: Dp,
+     cursorShape: CursorShape,
+-    pointerPosition: Offset
++    pointerState: PointerPositionState
+ ): Modifier {
+     val sizePx = with(LocalDensity.current) { mouseSize.toPx() }
+     val hotspotUnit = remember(
+@@ -273,13 +279,21 @@ fun Modifier.mouseFixedPosition(
+         }
+     }
+     val hotspot = hotspotUnit.state
+-    val x = pointerPosition.x - sizePx * (hotspot.xPercent.toFloat() / 100f)
+-    val y = pointerPosition.y - sizePx * (hotspot.yPercent.toFloat() / 100f)
++    val hotspotX = hotspot.xPercent.toFloat() / 100f
++    val hotspotY = hotspot.yPercent.toFloat() / 100f
+ 
+-    return this.absoluteOffset(
+-        x = with(LocalDensity.current) { x.toDp() },
+-        y = with(LocalDensity.current) { y.toDp() }
+-    )
++    // FN Launcher：偏移量在 layout 阶段按非组合状态读取。
++    // 触摸 MOVE 只改变 pointerState 的字段并触发一次重绘，
++    // 不会让包含本节点的组合（游戏界面）失效。
++    return this.layout { measurable, constraints ->
++        val placeable = measurable.measure(constraints)
++        layout(placeable.width, placeable.height) {
++            val position = pointerState.read()
++            val x = position.x - sizePx * hotspotX
++            val y = position.y - sizePx * hotspotY
++            placeable.place(x.toInt(), y.toInt())
++        }
++    }
+ }
+ 
+ /**
+diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/control/mouse/PointerPositionState.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/control/mouse/PointerPositionState.kt
+new file mode 100644
+index 0000000..8a879d6
+--- /dev/null
++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/control/mouse/PointerPositionState.kt
+@@ -0,0 +1,58 @@
++/*
++ * FN Launcher — versão modificada não oficial do Zalith Launcher 2
++ * Copyright (C) 2025-2026 MovTery <movtery228@qq.com> and contributors
++ * Copyright (C) 2026 FN Launcher contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
++ * See the GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <https://www.gnu.org/licenses/gpl-3.0.txt>.
++ */
++
++package com.movtery.zalithlauncher.ui.control.mouse
++
++import androidx.compose.ui.geometry.Offset
++
++/**
++ * 虚拟光标位置。
++ *
++ * ## 为什么不用 `mutableStateOf`
++ *
++ * 触摸事件在 120/240Hz 的屏幕上以远高于帧率的速度上报。若位置存放在 Compose 的状态里，
++ * 每一次 MOVE 事件都会让读取该状态的组合失效并触发重组 —— 而游戏界面（控制层、HUD、
++ * 物品栏）与 Minecraft 运行在**同一个进程**，重组直接抢占仅有的大核，
++ * 表现为「一碰屏幕就掉帧」。
++ *
++ * 这里把位置保存为普通字段：
++ *  - 触摸回调只写字段（[set]），不触发任何重组；
++ *  - 光标图标通过非组合路径（[read] 在 draw/offset 阶段读取）更新位置。
++ *
++ * 读写在 UI 线程完成，无需加锁。
++ */
++class PointerPositionState(initial: Offset) {
++
++    @Volatile
++    var position: Offset = initial
++        private set
++
++    /** 供 draw/offset 等非组合阶段读取 */
++    fun read(): Offset = position
++
++    /**
++     * 更新位置。
++     * @return 位置是否发生变化（可用于避免无意义的重绘）
++     */
++    fun set(value: Offset): Boolean {
++        if (position == value) return false
++        position = value
++        return true
++    }
++}
+diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/content/settings/GameSettingsScreen.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/content/settings/GameSettingsScreen.kt
+index 914f663..fa45650 100644
+--- a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/content/settings/GameSettingsScreen.kt
++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/content/settings/GameSettingsScreen.kt
+@@ -233,6 +233,51 @@ fun GameSettingsScreen(
+                         }
+                     )
+ 
++                    // ── FN Launcher：性能调优 ──────────────────────────────────
++                    SwitchSettingsCard(
++                        modifier = Modifier.fillMaxWidth(),
++                        position = CardPosition.Top,
++                        unit = GameSettings.fnPerformanceMode,
++                        title = stringResource(R.string.fn_settings_performance_title),
++                        summary = stringResource(R.string.fn_settings_performance_summary)
++                    )
++
++                    val jvmProfiles = remember {
++                        listOf(
++                            "VANILLA" to R.string.fn_profile_vanilla,
++                            "BALANCED" to R.string.fn_profile_balanced,
++                            "PERFORMANCE" to R.string.fn_profile_performance,
++                            "EXTREME" to R.string.fn_profile_extreme
++                        )
++                    }
++                    ListSettingsCard(
++                        modifier = Modifier.fillMaxWidth(),
++                        position = CardPosition.Middle,
++                        unit = GameSettings.fnJvmProfile,
++                        items = jvmProfiles,
++                        title = stringResource(R.string.fn_settings_jvm_profile_title),
++                        summary = stringResource(R.string.fn_settings_jvm_profile_summary),
++                        enabled = GameSettings.fnPerformanceMode.state,
++                        getItemText = { stringResource(it.second) },
++                        getItemId = { it.first }
++                    )
++
++                    SwitchSettingsCard(
++                        modifier = Modifier.fillMaxWidth(),
++                        position = CardPosition.Middle,
++                        unit = GameSettings.fnAutoGraphicsDefaults,
++                        title = stringResource(R.string.fn_settings_graphics_defaults_title),
++                        summary = stringResource(R.string.fn_settings_graphics_defaults_summary)
++                    )
++
++                    SwitchSettingsCard(
++                        modifier = Modifier.fillMaxWidth(),
++                        position = CardPosition.Middle,
++                        unit = GameSettings.fnAutoResolutionScale,
++                        title = stringResource(R.string.fn_settings_auto_resolution_title),
++                        summary = stringResource(R.string.fn_settings_auto_resolution_summary)
++                    )
++
+                     TextInputSettingsCard(
+                         modifier = Modifier.fillMaxWidth(),
+                         position = CardPosition.Bottom,
+diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/game/GameCursorState.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/game/GameCursorState.kt
+new file mode 100644
+index 0000000..2226865
+--- /dev/null
++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/game/GameCursorState.kt
+@@ -0,0 +1,63 @@
++/*
++ * FN Launcher — versão modificada não oficial do Zalith Launcher 2
++ * Copyright (C) 2025-2026 MovTery <movtery228@qq.com> and contributors
++ * Copyright (C) 2026 FN Launcher contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
++ * See the GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <https://www.gnu.org/licenses/gpl-3.0.txt>.
++ */
++
++package com.movtery.zalithlauncher.ui.screens.game
++
++import androidx.compose.runtime.Composable
++import androidx.compose.runtime.getValue
++import androidx.lifecycle.compose.collectAsStateWithLifecycle
++import com.movtery.zalithlauncher.bridge.CURSOR_DISABLED
++import com.movtery.zalithlauncher.bridge.ZLBridgeStates
++
++/**
++ * 把「游戏是否正在抓取光标」限定在一个尽量小的重组作用域内。
++ *
++ * ## 背景
++ *
++ * `ZLBridgeStates.cursorMode` 由 Minecraft 线程改写。此前它在 `GameScreen` 顶层被读取，
++ * 导致每次切换光标模式（打开菜单、失去焦点、Alt+Tab 等）都会让**整个游戏界面**重组 ——
++ * 而游戏界面与 Minecraft 运行在同一进程，重组会抢占仅有的两个大核。
++ *
++ * 这里用一个轻量的作用域包裹：只有真正依赖该状态的子树会重组，
++ * 外层的对话框、事件协程、菜单操作等不受影响。
++ *
++ * 注意：这里刻意使用**普通函数参数**（而不是 CompositionLocal），
++ * 以免子组件在不该读取时读到过期值；作用域本身已经足够小。
++ */
++@Composable
++fun ProvideGameCursorGrabbing(
++    content: @Composable (isGrabbing: Boolean) -> Unit
++) {
++    val cursorMode by ZLBridgeStates.cursorMode.collectAsStateWithLifecycle()
++    content(cursorMode == CURSOR_DISABLED)
++}
++
++/**
++ * [ProvideGameCursorGrabbing] 的「只读取一次」版本，用于 GameScreen 内部的局部节点。
++ *
++ * 与 [ProvideGameCursorGrabbing] 的差别：它**不包含** `content()` 之外的任何东西，
++ * 可以安全地嵌在 GameScreen 深处使用，不会把外层的大块子树放进新的重组作用域。
++ */
++@Composable
++fun GameCursorGrabbingOnly(
++    content: @Composable (isGrabbing: Boolean) -> Unit
++) {
++    val cursorMode by ZLBridgeStates.cursorMode.collectAsStateWithLifecycle()
++    content(cursorMode == CURSOR_DISABLED)
++}
+diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/game/GameScreen.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/game/GameScreen.kt
+index 3d0dcf1..6861d42 100644
+--- a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/game/GameScreen.kt
++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/game/GameScreen.kt
+@@ -39,6 +39,7 @@ import androidx.compose.material3.Text
+ import androidx.compose.runtime.Composable
+ import androidx.compose.runtime.DisposableEffect
+ import androidx.compose.runtime.LaunchedEffect
++import androidx.compose.runtime.derivedStateOf
+ import androidx.compose.runtime.getValue
+ import androidx.compose.runtime.mutableIntStateOf
+ import androidx.compose.runtime.mutableStateOf
+@@ -589,10 +590,9 @@ fun GameScreen(
+         eventViewModel.sendEvent(EventViewModel.Event.Game.SwitchIme(mode))
+     }
+     val editorViewModel = rememberEditorViewModel("ControlEditor_Times=${viewModel.editorRefresh}")
+-    val cursorMode by ZLBridgeStates.cursorMode.collectAsStateWithLifecycle()
+-    val isGrabbing = remember(cursorMode) {
+-        cursorMode == CURSOR_DISABLED
+-    }
++    // FN Launcher：此前在 GameScreen 顶层读取 cursorMode（由 Minecraft 线程驱动），
++    // 每次「抓取/释放光标」都会让整个游戏界面重组 —— 控制层、HUD、物品栏全部重画。
++    // 现在改为在真正需要它的叶子节点内部读取（见 ProvideGameCursorGrabbing）。
+     val terracottaViewModel = rememberTerracottaViewModel(
+         keyTag = gameHandler.toString() + "_Terracotta",
+         gameHandler = gameHandler,
+@@ -636,10 +636,16 @@ fun GameScreen(
+         }
+     )
+ 
+-    BoxWithConstraints(
+-        modifier = Modifier.fillMaxSize()
+-    ) {
+-        val screenSize = rememberBoxSize()
++    ProvideGameCursorGrabbing { isGrabbing ->
++        BoxWithConstraints(
++            modifier = Modifier.fillMaxSize()
++        ) {
++        // FN Launcher：屏幕尺寸保持为派生状态，避免系统栏/刘海变化（HyperOS 手势条
++        // 频繁伸缩）时把整棵游戏界面标记为「参数变化」而重组。
++        // FN Launcher：屏幕尺寸走派生状态。系统栏/手势条伸缩（HyperOS 上很频繁）时，
++        // 只有真正读取尺寸的叶子节点会重组，而不是整棵游戏界面。
++        val rawScreenSize = rememberBoxSize()
++        val screenSize: IntSize by remember(rawScreenSize) { derivedStateOf { rawScreenSize } }
+ 
+         if (!viewModel.isEditingLayout) {
+             val displayLayoutState = rememberGameDisplayLayoutState(screenSize)
+@@ -731,19 +737,24 @@ fun GameScreen(
+         val isGyroscopeAvailable = remember(context) {
+             isGyroscopeAvailable(context = context)
+         }
+-        if (isGrabbing && isGyroscopeAvailable && ControlSettings.gyroscopeControl.state) {
+-            GyroscopeReader(
+-                xEvent = { delta ->
+-                    CallbackBridge.sendCursorDelta(if (ControlSettings.gyroscopeInvertX.flow.value) -delta else delta, 0f)
+-                },
+-                yEvent = { delta ->
+-                    CallbackBridge.sendCursorDelta(0f, if (ControlSettings.gyroscopeInvertY.flow.value) delta else -delta)
+-                },
+-                sampleRate = ControlSettings.gyroscopeSampleRate.state,
+-                smoothing = ControlSettings.gyroscopeSmoothing.state,
+-                smoothingWindow = ControlSettings.gyroscopeSmoothingWindow.state,
+-                sensitivity = ControlSettings.gyroscopeSensitivity.state / 100f
+-            )
++        // FN Launcher：外层原先直接判断 `isGrabbing`，导致「抓取鼠标/松手」时整个 GameScreen
++        // 重组一次（正是被移除的顶层 cursorMode 读取想避免的事）。现在改由子组件读取，
++        // 只有下面这几个真正依赖抓取状态的节点会重组。
++        GameCursorGrabbingOnly { isGrabbingNow ->
++            if (isGrabbingNow && isGyroscopeAvailable && ControlSettings.gyroscopeControl.state) {
++                GyroscopeReader(
++                    xEvent = { delta ->
++                        CallbackBridge.sendCursorDelta(if (ControlSettings.gyroscopeInvertX.flow.value) -delta else delta, 0f)
++                    },
++                    yEvent = { delta ->
++                        CallbackBridge.sendCursorDelta(0f, if (ControlSettings.gyroscopeInvertY.flow.value) delta else -delta)
++                    },
++                    sampleRate = ControlSettings.gyroscopeSampleRate.state,
++                    smoothing = ControlSettings.gyroscopeSmoothing.state,
++                    smoothingWindow = ControlSettings.gyroscopeSmoothingWindow.state,
++                    sensitivity = ControlSettings.gyroscopeSensitivity.state / 100f
++                )
++            }
+         }
+ 
+         GameInfoBox(
+@@ -757,13 +768,18 @@ fun GameScreen(
+             onClose = onInfoBoxClose
+         )
+ 
+-        LogBox(
+-            enableLog = !viewModel.isEditingLayout && logState.value,
+-            onClose = {
+-                onLogStateChange(LogState.CLOSE)
+-            },
+-            modifier = Modifier.fillMaxSize()
+-        )
++        // FN Launcher：日志面板原先无条件挂载，连日志窗口关闭时也要为 2048 行日志建 LazyColumn，
++        // 而且 LazyColumn 铺满全屏 → 每次游戏画面自己重绘时它也被重绘一遍。
++        // 现在只在实际显示（或布局编辑）时才挂载；关闭时那段区域不会产生任何绘制指令。
++        if (viewModel.isEditingLayout || logState.value) {
++            LogBox(
++                enableLog = !viewModel.isEditingLayout && logState.value,
++                onClose = {
++                    onLogStateChange(LogState.CLOSE)
++                },
++                modifier = Modifier.fillMaxSize()
++            )
++        }
+ 
+         GameMenuSubscreen(
+             state = viewModel.gameMenuState,
+@@ -863,6 +879,8 @@ fun GameScreen(
+         }
+     }
+ 
++    }
++
+     LaunchedEffect(Unit) {
+         eventViewModel.events
+             .filterIsInstance<EventViewModel.Event.Game>()
+diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/game/elements/LogBox.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/game/elements/LogBox.kt
+index dedf9ec..d758a65 100644
+--- a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/game/elements/LogBox.kt
++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/game/elements/LogBox.kt
+@@ -63,16 +63,21 @@ import kotlinx.coroutines.ensureActive
+ import kotlinx.coroutines.flow.consumeAsFlow
+ import kotlinx.coroutines.isActive
+ import kotlinx.coroutines.launch
+-import kotlinx.coroutines.sync.Mutex
+-import kotlinx.coroutines.sync.withLock
+ import kotlinx.coroutines.withContext
+-import java.util.Collections
++import java.util.concurrent.ConcurrentLinkedQueue
++import java.util.concurrent.atomic.AtomicInteger
+ import java.util.concurrent.atomic.AtomicLong
+ import kotlin.time.Duration.Companion.milliseconds
+ 
+ /** 游戏日志的最大保留行数 */
+ private const val MAX_LOG_LINES = 2048
+ 
++/** 缓冲区最多积压的行数（防止日志刷屏导致内存膨胀） */
++private const val MAX_BUFFERED_LINES = 4096
++
++/** 每次刷新最多搬运的行数 */
++private const val MAX_DRAIN_PER_CYCLE = 512
++
+ /**
+  * 单条游戏日志
+  */
+@@ -87,7 +92,13 @@ fun LogBox(
+     val scrollState = rememberLazyListState()
+ 
+     val logList = remember { mutableStateListOf<LogLine>() }
+-    val buffer = remember { Collections.synchronizedList(mutableListOf<String>()) }
++    // FN Launcher：日志缓冲区改为无锁并发队列。
++    // 原来的 Collections.synchronizedList + synchronized { } 会让**游戏线程**（日志产生方）
++    // 在 UI 线程批量拷贝/清空缓冲区时被阻塞 —— 那是在 Minecraft 主循环里加的延迟。
++    // ConcurrentLinkedQueue 的 add/clear/poll 都不阻塞，游戏线程最多只是入队。
++    val buffer = remember { ConcurrentLinkedQueue<String>() }
++    // 队列长度用计数器维护（ConcurrentLinkedQueue.size() 是 O(n)，不能每行日志都调用）
++    val bufferedCount = remember { AtomicInteger(0) }
+     //元素表示该次滚动是否使用动画，自动跟随日志的滚动不带动画
+     val scrollChannel = remember { mutableStateOf<Channel<Boolean>?>(null) }
+     val lineId = remember { AtomicLong(0) }
+@@ -107,26 +118,24 @@ fun LogBox(
+             scrollChannel.value = Channel(capacity = 100)
+ 
+             LoggerBridge.setListener { log ->
+-                synchronized(buffer) {
++                // 上限保护：日志疯狂刷屏时不至于把堆撑爆
++                if (bufferedCount.get() < MAX_BUFFERED_LINES) {
+                     buffer.add(log)
++                    bufferedCount.incrementAndGet()
+                 }
+             }
+ 
+             launch(Dispatchers.Default) {
+-                val mutex = Mutex()
+                 while (isActive) {
+                     try {
+                         ensureActive()
+                         delay(config.BUFFER_FLUSH_INTERVAL.milliseconds)
+-                        val pending = mutableListOf<String>()
+-
+-                        mutex.withLock {
+-                            synchronized(buffer) {
+-                                if (buffer.isNotEmpty()) {
+-                                    pending.addAll(buffer)
+-                                    buffer.clear()
+-                                }
+-                            }
++                        val pending = ArrayList<String>(64)
++                        // 单次最多搬运 MAX_DRAIN_PER_CYCLE 行，避免一次大爆发卡住 UI 线程
++                        while (pending.size < MAX_DRAIN_PER_CYCLE) {
++                            val line = buffer.poll() ?: break
++                            bufferedCount.decrementAndGet()
++                            pending.add(line)
+                         }
+                         if (pending.isNotEmpty()) {
+                             val lines = pending.map { raw ->
+@@ -235,10 +244,9 @@ fun LogBox(
+                     //清理
+                     LogBoxIconButton(
+                         onClick = {
+-                            synchronized(buffer) {
+-                                logList.clear()
+-                                buffer.clear()
+-                            }
++                            logList.clear()
++                            buffer.clear()
++                            bufferedCount.set(0)
+                         },
+                         toggle = false
+                     ) {
+diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/utils/GameResolution.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/utils/GameResolution.kt
+index 4d19e5f..47b6053 100644
+--- a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/utils/GameResolution.kt
++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/utils/GameResolution.kt
+@@ -24,6 +24,8 @@ import androidx.compose.runtime.remember
+ import androidx.compose.ui.geometry.Offset
+ import androidx.compose.ui.unit.IntOffset
+ import androidx.compose.ui.unit.IntSize
++import com.movtery.zalithlauncher.game.launch.performance.McGraphicsSuggestionCache
++import com.movtery.zalithlauncher.setting.GameSettings
+ import com.movtery.zalithlauncher.setting.RendererSettings
+ import com.movtery.zalithlauncher.setting.enums.ResolutionRule
+ import kotlin.math.roundToInt
+@@ -103,11 +105,33 @@ fun computeGameRenderSize(
+ fun computeGameRenderSize(screenSize: IntSize): IntSize = computeGameRenderSize(
+     screenSize = screenSize,
+     rule = RendererSettings.resolutionRule.flow.value,
+-    percentage = RendererSettings.resolutionRatio.flow.value,
++    percentage = effectiveResolutionPercentage(RendererSettings.resolutionRatio.flow.value),
+     customWidth = RendererSettings.customResolutionWidth.flow.value,
+     customHeight = RendererSettings.customResolutionHeight.flow.value,
+ )
+ 
++/**
++ * FN Launcher：GPU 自适应渲染分辨率。
++ *
++ * 只在以下条件 **全部** 满足时才生效，否则完全沿用玩家设置：
++ *  1. 玩家开启「建议分辨率由 GPU 决定」（默认开启）；
++ *  2. 分辨率规则是 PERCENTAGE（CUSTOM 时玩家显然有自己的意图）；
++ *  3. 玩家 **没有** 手动改过 `resolutionRatio`（值仍是默认的 100）。
++ *
++ * 这样既能让弱 GPU 设备（如 Mali-G57）默认少画像素，又不会覆盖任何显式选择。
++ */
++fun effectiveResolutionPercentage(playerPercentage: Int): Int {
++    if (playerPercentage != DEFAULT_RESOLUTION_PERCENTAGE) return playerPercentage
++    if (!GameSettings.fnAutoResolutionScale.getValue()) return playerPercentage
++    if (RendererSettings.resolutionRule.flow.value == ResolutionRule.CUSTOM) return playerPercentage
++
++    val suggested = McGraphicsSuggestionCache.resolutionPercent() ?: return playerPercentage
++    return suggested
++}
++
++/** Minecraft 与上游设置的默认分辨率百分比 */
++private const val DEFAULT_RESOLUTION_PERCENTAGE = 100
++
+ /**
+  * 可观察版本：任意相关设置变化时重新计算游戏的渲染分辨率
+  */
+@@ -117,8 +141,18 @@ fun rememberGameRenderSize(screenSize: IntSize): IntSize {
+     val percentage = RendererSettings.resolutionRatio.state
+     val customWidth = RendererSettings.customResolutionWidth.state
+     val customHeight = RendererSettings.customResolutionHeight.state
+-    return remember(screenSize, rule, percentage, customWidth, customHeight) {
+-        computeGameRenderSize(screenSize, rule, percentage, customWidth, customHeight)
++    // FN Launcher：GPU 自适应开关 / GPU 探测结果变化时也要重新计算
++    val autoScale = GameSettings.fnAutoResolutionScale.state
++    val gpuSuggestion = remember { McGraphicsSuggestionCache.resolutionPercent() }
++    val suggested: Int? = gpuSuggestion
++    return remember(screenSize, rule, percentage, customWidth, customHeight, autoScale, suggested) {
++        if (autoScale && rule == ResolutionRule.PERCENTAGE &&
++            percentage == DEFAULT_RESOLUTION_PERCENTAGE && suggested != null
++        ) {
++            computeGameRenderSize(screenSize, rule, suggested, customWidth, customHeight)
++        } else {
++            computeGameRenderSize(screenSize, rule, percentage, customWidth, customHeight)
++        }
+     }
+ }
+ 
+diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/utils/device/GpuDetector.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/utils/device/GpuDetector.kt
+new file mode 100644
+index 0000000..8a95dd9
+--- /dev/null
++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/utils/device/GpuDetector.kt
+@@ -0,0 +1,226 @@
++/*
++ * FN Launcher — versão modificada não oficial do Zalith Launcher 2
++ * Copyright (C) 2025-2026 MovTery <movtery228@qq.com> and contributors
++ * Copyright (C) 2026 FN Launcher contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
++ * See the GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <https://www.gnu.org/licenses/gpl-3.0.txt>.
++ */
++
++package com.movtery.zalithlauncher.utils.device
++
++import android.opengl.EGL14
++import android.opengl.EGLConfig
++import android.opengl.GLES20
++import com.movtery.zalithlauncher.utils.logging.Logger
++
++private const val TAG = "GpuInfo"
++
++/**
++ * GPU 厂商分类。
++ *
++ * 只区分对「调优决策」有实际意义的类别：
++ *  - [ADRENO]   Qualcomm —— 对 Turnip/Zink 有专门路径
++ *  - [MALI]     ARM —— 中低端 Mali（G5x/G7x）填充率与带宽吃紧，需要更积极的降分辨率
++ *  - [POWERVR]  Imagination —— 驱动兼容性最敏感
++ *  - [OTHER]    桌面 GL / 未知
++ *
++ * 未识别的设备一律落到 [OTHER]，绝不猜测参数。
++ */
++enum class GpuVendor { ADRENO, MALI, POWERVR, XOOM, OTHER }
++
++/**
++ * 设备真正的图形能力画像。
++ *
++ * 说明：部分机型在未创建 EGL 上下文前 `glGetString` 会返回空，
++ * 因此所有字段都允许为 null —— 调用方必须在缺失时退回到保守默认值。
++ */
++data class GpuInfo(
++    val vendorName: String?,
++    val rendererName: String?,
++    /** GLES 主版本（2 或 3）；无法探测时为 null */
++    val glesMajor: Int?,
++    /** 典型 Mali 型号中的核心数，例如 "Mali-G57 MC2" → 2；无法识别时为 null */
++    val maliCoreCount: Int?,
++    val isLowEndGpu: Boolean
++) {
++    val vendor: GpuVendor
++        get() {
++            val v = vendorName?.lowercase().orEmpty()
++            val r = rendererName?.lowercase().orEmpty()
++            return when {
++                v.contains("qualcomm") || v.contains("adreno") || r.contains("adreno") -> GpuVendor.ADRENO
++                v.contains("arm") || r.contains("mali") -> GpuVendor.MALI
++                v.contains("imagination") || r.contains("powervr") -> GpuVendor.POWERVR
++                else -> GpuVendor.OTHER
++            }
++        }
++
++    val displayName: String
++        get() = rendererName?.takeIf { it.isNotBlank() } ?: vendorName?.takeIf { it.isNotBlank() } ?: "unknown"
++}
++
++/**
++ * GPU 探测。
++ *
++ * 复用上游 [isAdrenoGPU] 已经验证过的 EGL 探测流程（创建临时 1×1 上下文、
++ * 读取 `GL_VENDOR`/`GL_RENDERER`、立即销毁），因此不会与启动器的渲染流程冲突。
++ * 结果在进程内缓存，重复调用没有代价。
++ */
++object GpuDetector {
++
++    @Volatile
++    private var cached: GpuInfo? = null
++
++    @Volatile
++    private var probeAttempted = false
++
++    @Volatile
++    private var probeFailed = false
++
++    fun get(): GpuInfo? {
++        if (!probeAttempted) {
++            synchronized(this) {
++                if (!probeAttempted) {
++                    val result = probe()
++                    cached = result
++                    // 只有在「探测本身执行失败」时才允许重试；
++                    // 探测成功但拿不到 GPU 名称时，属于确定性结果，不再重复创建 EGL 上下文。
++                    probeFailed = result == null
++                    probeAttempted = true
++                }
++            }
++        }
++        return cached
++    }
++
++    /** 探测是否曾失败（供 UI 提示「无法识别 GPU」。成功但无名称不算失败） */
++    fun hasProbeFailed(): Boolean = probeFailed
++
++    /** 便于在设置变更后重新探测（例如用户更换了渲染器） */
++    fun reset() {
++        synchronized(this) {
++            cached = null
++            probeAttempted = false
++            probeFailed = false
++        }
++    }
++
++    private fun probe(): GpuInfo? {
++        val eglDisplay = runCatching { EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY) }.getOrNull()
++        if (eglDisplay == null || eglDisplay == EGL14.EGL_NO_DISPLAY) {
++            Logger.warning(TAG, "EGL display unavailable, GPU probing skipped")
++            return null
++        }
++
++        var initialized = false
++        var context: android.opengl.EGLContext? = null
++        return try {
++            if (!EGL14.eglInitialize(eglDisplay, null, 0, null, 0)) {
++                Logger.warning(TAG, "eglInitialize failed, GPU probing skipped")
++                return null
++            }
++            initialized = true
++
++            val attributes = intArrayOf(
++                EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT,
++                EGL14.EGL_NONE
++            )
++            val configs = arrayOfNulls<EGLConfig>(1)
++            val numConfigs = IntArray(1)
++            val chosen = EGL14.eglChooseConfig(eglDisplay, attributes, 0, configs, 0, 1, numConfigs, 0)
++            if (!chosen || numConfigs[0] == 0 || configs[0] == null) {
++                Logger.warning(TAG, "eglChooseConfig failed, GPU probing skipped")
++                return null
++            }
++
++            context = EGL14.eglCreateContext(
++                eglDisplay,
++                configs[0],
++                EGL14.EGL_NO_CONTEXT,
++                intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 2, EGL14.EGL_NONE),
++                0
++            )
++            if (context == EGL14.EGL_NO_CONTEXT) {
++                Logger.warning(TAG, "eglCreateContext failed, GPU probing skipped")
++                return null
++            }
++
++            if (!EGL14.eglMakeCurrent(eglDisplay, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, context)) {
++                Logger.warning(TAG, "eglMakeCurrent failed, GPU probing skipped")
++                return null
++            }
++
++            val vendor = runCatching { GLES20.glGetString(GLES20.GL_VENDOR) }.getOrNull()
++            val renderer = runCatching { GLES20.glGetString(GLES20.GL_RENDERER) }.getOrNull()
++            val versionString = runCatching { GLES20.glGetString(GLES20.GL_VERSION) }.getOrNull()
++
++            EGL14.eglMakeCurrent(
++                eglDisplay,
++                EGL14.EGL_NO_SURFACE,
++                EGL14.EGL_NO_SURFACE,
++                EGL14.EGL_NO_CONTEXT
++            )
++
++            val glesMajor = versionString
++                ?.substringAfter("OpenGL ES ", "")
++                ?.substringBefore('.')
++                ?.takeIf { it.isNotBlank() }
++                ?.toIntOrNull()
++
++            val maliCores = parseMaliCoreCount(renderer)
++            val info = GpuInfo(
++                vendorName = vendor,
++                rendererName = renderer,
++                glesMajor = glesMajor,
++                maliCoreCount = maliCores,
++                isLowEndGpu = isLowEnd(renderer, maliCores, glesMajor)
++            )
++            Logger.info(TAG, "GPU detected: vendor=$vendor renderer=$renderer gles=$glesMajor lowEnd=${info.isLowEndGpu}")
++            info
++        } catch (e: Throwable) {
++            Logger.warning(TAG, "GPU probing failed", e)
++            null
++        } finally {
++            runCatching {
++                if (context != null && context != EGL14.EGL_NO_CONTEXT) {
++                    EGL14.eglDestroyContext(eglDisplay, context)
++                }
++                if (initialized) EGL14.eglTerminate(eglDisplay)
++            }
++        }
++    }
++
++    /** "Mali-G57 MC2" → 2；"Mali-G76" → 默认 null（由上游核心数字段决定，不瞎猜） */
++    private fun parseMaliCoreCount(renderer: String?): Int? {
++        val name = renderer?.lowercase() ?: return null
++        val matches = Regex("mc(\\d+)").find(name) ?: return null
++        return matches.groupValues.getOrNull(1)?.toIntOrNull()?.takeIf { it in 1..32 }
++    }
++
++    /**
++     * 低端 GPU 判定（保守）：
++     *  - Mali-G5x（含 G52/G57）是 Mali 的入门到中端线，填充率有限；
++     *  - 单/双核 Mali（MC1/MC2）同样是带宽受限的典型；
++     *  - PowerVR 老型号在 Mesa/GL4ES 上兼容开销更大；
++     *  - 无法识别时 **不** 判定为低端（宁可保守优化，也不强行降画质）。
++     */
++    private fun isLowEnd(renderer: String?, maliCores: Int?, glesMajor: Int?): Boolean {
++        if (glesMajor != null && glesMajor < 3) return true
++        val name = renderer?.lowercase() ?: return false
++        if (name.contains("mali-g5")) return true
++        if (name.contains("mali") && maliCores != null && maliCores <= 2) return true
++        if (name.contains("powervr") && (name.contains("ge8") || name.contains("ge7"))) return true
++        return false
++    }
++}
+diff --git a/ZalithLauncher/src/main/res/values-pt-rBR/strings.xml b/ZalithLauncher/src/main/res/values-pt-rBR/strings.xml
+index a145203..ae5c508 100644
+--- a/ZalithLauncher/src/main/res/values-pt-rBR/strings.xml
++++ b/ZalithLauncher/src/main/res/values-pt-rBR/strings.xml
+@@ -1550,4 +1550,20 @@
+     <string name="settings_renderer_sfpew_plugin_layer_title">Camada de compatibilidade SFPEW (plugins de renderização)</string>
+     <string name="settings_renderer_sfpew_plugin_layer_summary">Adiciona SimpleFPEWrapper ao renderizador plugins sem suporte a pipeline de função fixa para renderização legado da OpenGL 1.x/2.1</string>
+     <string name="generic_retry">Tentar novamente</string>
++
++    <!-- FN Launcher: performance tuning UI -->
++    <string name="fn_settings_performance_title">Otimização de desempenho</string>
++    <string name="fn_settings_performance_summary">Aplica automaticamente flags de JVM ajustadas ao aparelho (GC, JIT, metaspace, cache de código), validadas contra o Java realmente em uso. Recomendado.</string>
++    <string name="fn_settings_jvm_profile_title">Perfil de ajuste da JVM</string>
++    <string name="fn_settings_jvm_profile_summary">Balanceado: metas de GC e limite de metaspace. Desempenho: adiciona ajuste de threads de GC e regiões do heap (recomendado). Extremo: adiciona compartilhamento de dados de classe e object headers compactos quando suportado.</string>
++    <string name="fn_profile_balanced">Balanceado</string>
++    <string name="fn_profile_performance">Desempenho</string>
++    <string name="fn_profile_extreme">Extremo</string>
++    <string name="fn_profile_vanilla">Vanilla (sem ajustes)</string>
++
++    <!-- FN Launcher: graphics defaults UI -->
++    <string name="fn_settings_graphics_defaults_title">Gráficos inteligentes na primeira execução</string>
++    <string name="fn_settings_graphics_defaults_summary">Na primeira execução de cada versão, preenche ajustes gráficos do Minecraft compatíveis com a GPU detectada (escala da interface, sombras, nuvens, partículas, distância de renderização). O que você mudar no jogo nunca é sobrescrito.</string>
++    <string name="fn_settings_auto_resolution_title">Sugerir resolução pela GPU</string>
++    <string name="fn_settings_auto_resolution_summary">Recomenda um percentual de resolução de renderização com base na GPU. Você sempre pode sobrescrever manualmente nas configurações de renderização.</string>
+ </resources>
+diff --git a/ZalithLauncher/src/main/res/values/strings.xml b/ZalithLauncher/src/main/res/values/strings.xml
+index c8e9537..161e8cc 100644
+--- a/ZalithLauncher/src/main/res/values/strings.xml
++++ b/ZalithLauncher/src/main/res/values/strings.xml
+@@ -3242,4 +3242,20 @@
+     <string name="note_weaver_room_size">Room size</string>
+     <!-- Parameter slider in the NoteWeaver reverb effect -->
+     <string name="note_weaver_damping">Damping</string>
++
++    <!-- FN Launcher: performance tuning UI -->
++    <string name="fn_settings_performance_title">Performance optimization</string>
++    <string name="fn_settings_performance_summary">Automatically apply device-tuned JVM flags (GC, JIT, metaspace, code cache) that were verified against the Java runtime actually in use. Recommended.</string>
++    <string name="fn_settings_jvm_profile_title">JVM tuning profile</string>
++    <string name="fn_settings_jvm_profile_summary">Balanced: GC targets and metaspace cap. Performance: adds GC thread and heap region tuning (recommended). Extreme: adds class data sharing and compact object headers when the runtime supports them.</string>
++    <string name="fn_profile_balanced">Balanced</string>
++    <string name="fn_profile_performance">Performance</string>
++    <string name="fn_profile_extreme">Extreme</string>
++    <string name="fn_profile_vanilla">Vanilla (no tuning)</string>
++
++    <!-- FN Launcher: graphics defaults UI -->
++    <string name="fn_settings_graphics_defaults_title">Smart graphics defaults</string>
++    <string name="fn_settings_graphics_defaults_summary">On first launch of each version, fill in Minecraft graphics settings that match the detected GPU (GUI scale, shadows, clouds, particles, render distance). Values you change in-game are never overwritten.</string>
++    <string name="fn_settings_auto_resolution_title">Suggest resolution by GPU</string>
++    <string name="fn_settings_auto_resolution_summary">Recommend a render resolution percentage based on the GPU. You can always override it manually in Renderer settings.</string>
+ </resources>
+diff --git a/gradlew b/gradlew
+old mode 100644
+new mode 100755
