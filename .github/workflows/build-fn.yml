@@ -8,7 +8,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v4
 
       - name: Aplicar patch FN
         run: |
@@ -23,39 +23,43 @@ jobs:
             echo "arquivo do patch nao encontrado"
           fi
 
-      - uses: actions/setup-java@v5
+      - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '21'
 
-      - uses: gradle/actions/setup-gradle@v5
-
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-linux-android
+          targets: aarch64-linux-android,armv7-linux-androideabi,i686-linux-android,x86_64-linux-android
 
       - name: Instalar cargo-ndk
-        run: |
-          curl -sL "https://github.com/bbqsrc/cargo-ndk/releases/download/v4.1.2/cargo-ndk-x86_64-unknown-linux-gnu-v4.1.2.tgz" | tar xz -C "$HOME/.cargo/bin" --strip-components=1
-          chmod +x "$HOME/.cargo/bin"/cargo-ndk*
-          cargo ndk --version
+        run: cargo install cargo-ndk --locked
 
-      - name: Configurar Android NDK
-        run: |
-          ndk=$(ls -d "$ANDROID_HOME"/ndk/* 2>/dev/null | sort -V | tail -1)
-          if [ -z "$ndk" ] || [ ! -f "$ndk/source.properties" ]; then
-            sdkmanager --install "ndk;27.0.12077973"
-            ndk=$(ls -d "$ANDROID_HOME"/ndk/* | sort -V | tail -1)
-          fi
-          echo "ANDROID_NDK_HOME=$ndk" >> "$GITHUB_ENV"
-          echo "NDK: $ndk"
-
-      - name: Compilar APK
+      - name: Compilar APK (arm64, Debug)
+        id: build
+        continue-on-error: true
         run: |
           chmod +x gradlew
-          ./gradlew ZalithLauncher:assembleDebug -Darch=arm64 --no-daemon
+          set -o pipefail
+          ./gradlew ZalithLauncher:assembleDebug -Darch=arm64 --no-daemon 2>&1 | tee build.log
+
+      - name: Mostrar o erro na pagina Summary
+        if: steps.build.outcome == 'failure'
+        run: |
+          {
+            echo "## O build falhou - ultimas linhas do erro"
+            echo ""
+            echo '```'
+            tail -60 build.log
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Marcar como falha (se a compilacao falhou)
+        if: steps.build.outcome == 'failure'
+        run: exit 1
 
       - name: Guardar APK
+        if: steps.build.outcome == 'success'
         uses: actions/upload-artifact@v4
         with:
           name: apk
