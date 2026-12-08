@@ -1,0 +1,90 @@
+name: Build FN APK
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Configurar Node 24 (exigido pelas actions novas)
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Aplicar patch FN
+        run: |
+          if [ -f fn-launcher-performance.patch ]; then
+            if git apply --check fn-launcher-performance.patch; then
+              git apply fn-launcher-performance.patch
+              echo "PATCH APLICADO"
+            else
+              echo "PATCH FALHOU - build segue sem otimizacoes"
+            fi
+          else
+            echo "arquivo do patch nao encontrado"
+          fi
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi,i686-linux-android,x86_64-linux-android
+
+      - name: Conferir toolchain Rust
+        run: |
+          rustc --version
+          cargo --version
+          rustup target list --installed
+          echo "--- alvos exigidos pelo PetLib ---"
+          for t in aarch64-linux-android armv7-linux-androideabi i686-linux-android x86_64-linux-android; do
+            rustup target list --installed | grep -qx "$t" && echo "OK  $t" || echo "FALTA $t"
+          done
+
+      - name: Instalar cargo-ndk
+        run: cargo install cargo-ndk --locked
+
+      - name: Conferir NDK
+        run: |
+          ndk=$(ls -d "$ANDROID_NDK_HOME" 2>/dev/null || ls -d "$ANDROID_HOME"/ndk/* 2>/dev/null | sort -V | tail -1)
+          echo "NDK: $ndk"
+          test -f "$ndk/source.properties" && cat "$ndk/source.properties"
+
+      - name: Compilar APK (arm64, Debug)
+        id: build
+        continue-on-error: true
+        run: |
+          chmod +x gradlew
+          set -o pipefail
+          ./gradlew ZalithLauncher:assembleDebug -Darch=arm64 --no-daemon 2>&1 | tee build.log
+
+      - name: Mostrar o erro na pagina Summary
+        if: steps.build.outcome == 'failure'
+        run: |
+          {
+            echo "## O build falhou - ultimas linhas do erro"
+            echo ""
+            echo '```'
+            tail -60 build.log
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Marcar como falha (se a compilacao falhou)
+        if: steps.build.outcome == 'failure'
+        run: exit 1
+
+      - name: Guardar APK
+        if: steps.build.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: apk
+          path: ZalithLauncher/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
